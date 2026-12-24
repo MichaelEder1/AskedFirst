@@ -1,41 +1,42 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>TagLens Settings</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>TagLens settings</title>
+  <link rel="stylesheet" href="theme.css">
   <link rel="stylesheet" href="options.css">
 </head>
 <body>
-  <div class="tl-opts">
-    <div class="tl-opts-header">
-      <span class="tl-opts-title">TagLens Settings</span>
-      <span class="tl-opts-sub">Changes apply immediately on every open tab</span>
-    </div>
+  <main>
+    <h1>TagLens settings</h1>
+    <p class="intro">Changes are saved right away and apply to all open tabs.</p>
+    <p class="error" id="saveError" role="alert" hidden></p>
 
-    <div class="tl-opts-section">
-      <h2>Custom trackers</h2>
-      <p class="tl-opts-hint">Add a name and a piece of the request/script domain to detect trackers not built in (e.g. a first-party analytics subdomain).</p>
-      <form id="customForm" class="tl-custom-form">
-        <input type="text" id="customName" placeholder="Name (e.g. Acme Analytics)" required />
-        <input type="text" id="customPattern" placeholder="Domain pattern (e.g. analytics.acme.com)" required />
-        <button type="submit">Add</button>
+    <section>
+      <h2>Your own trackers</h2>
+      <p class="hint">Add an address, or part of one, that TagLens should report as a tracker. Useful for analytics that run on your own subdomain.</p>
+      <form id="customForm" class="custom-form">
+        <label>Name <input type="text" id="customName" placeholder="Acme Analytics" maxlength="60" required></label>
+        <label>Address contains <input type="text" id="customPattern" placeholder="analytics.acme.com" maxlength="200" required></label>
+        <button type="submit" class="text-button">Add tracker</button>
       </form>
-      <div id="customList" class="tl-custom-list"></div>
-    </div>
+      <ul id="customList" class="custom-list"></ul>
+    </section>
 
-    <div class="tl-opts-section">
-      <h2>Trackers</h2>
-      <p class="tl-opts-hint">Uncheck anything you don't want cluttering results.</p>
-      <div id="trackerList" class="tl-checklist"></div>
-    </div>
+    <section>
+      <h2>Built-in trackers</h2>
+      <p class="hint">Trackers you switch off are left out of the panel and the badge count.</p>
+      <ul id="trackerList" class="checklist"></ul>
+    </section>
 
-    <div class="tl-opts-section">
-      <h2>Consent management platforms</h2>
-      <div id="cmpList" class="tl-checklist"></div>
-    </div>
-  </div>
+    <section>
+      <h2>Consent platforms</h2>
+      <ul id="cmpList" class="checklist"></ul>
+    </section>
+  </main>
 
+  <script src="trackers.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

@@ -1,634 +1,506 @@
 // TagLens - Background service worker
-// Source of truth for per-tab detection state. Aggregates:
-//  - DOM findings reported by content scripts in every frame of a tab
-//  - Network-observed trackers (via webRequest) - catches beacon/pixel requests
-//    that never show up in the DOM (e.g. tags that only fire after consent accept)
-//  - Real cookie data (via chrome.cookies) - sees httpOnly cookies that
-//    document.cookie in the content script never could
-//  - SPA soft-navigation (via webNavigation.onHistoryStateUpdated) - more robust
-//    than relying on the page's own history.pushState being monkey-patchable
+//
+// Holds the state of every tab. It combines:
+//  - what content.js reports from each frame
+//  - tracker requests seen by webRequest, which catches tags that never appear
+//    in the DOM (beacons, tags fired from inside a GTM container)
+//  - the browser's cookie jar, including httpOnly cookies
+//
+// Chrome stops this worker whenever it is idle, so state is mirrored to
+// chrome.storage.session and every handler has to cope with a cold start.
+importScripts('trackers.js');
 
-// Clicking the toolbar icon opens the side panel directly instead of a popup.
-try { chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }); } catch (e) { /* ignore */ }
+// A consent change is noticed up to a moment after it happened. A tag that starts
+// just before a grant was most likely started by it, so don't accuse it.
+const CONSENT_GRACE_MS = 500;
+const MAX_LOG = 20;
+const MAX_DATALAYER_EVENTS = 50;
+const MAX_DATALAYER_CHARS = 60000;
+const BADGE_COLOR = '#4a5265';
+const BADGE_COLOR_PROBLEM = '#b83a2b';
+
+// Most chrome.* calls fail harmlessly if the tab closed in the meantime.
+const ignoreErrors = (promise) => { if (promise && promise.catch) promise.catch(() => {}); };
+
+ignoreErrors(chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }));
 
 // ============================================================
-// NETWORK TRACKER PATTERNS
-// Mirrors the tracker list in content.js (names must match so the popup can
-// merge DOM- and network-detected entries for the same tracker).
+// SETTINGS
 // ============================================================
-// Many tags fired from *inside* a GTM container (GA4, Ads, UET, ...) never
-// create a matching <script> element or a readable inline gtag() call - GTM's
-// own bundle sends the hit directly via fetch/beacon. The request URL itself
-// is often the only place the actual tag ID survives (e.g. ?tid=G-XXXX on
-// the GA4 collect endpoint), so each entry can optionally extract it.
-function idFromQuery(url, param, idPattern) {
+const settings = { disabledDetectors: [], customTrackers: [] };
+
+async function loadSettings() {
   try {
-    const re = new RegExp('[?&]' + param + '=([^&]+)', 'i');
-    const m = url.match(re);
-    if (!m) return null;
-    const val = decodeURIComponent(m[1]);
-    if (idPattern) { const im = val.match(idPattern); return im ? im[0] : null; }
-    return val;
-  } catch (e) { return null; }
-}
-function idFromPath(url, pathPattern) {
-  try { const m = url.match(pathPattern); return m ? m[1] : null; } catch (e) { return null; }
+    const data = await chrome.storage.sync.get(['disabledDetectors', 'customTrackers']);
+    settings.disabledDetectors = Array.isArray(data.disabledDetectors) ? data.disabledDetectors : [];
+    settings.customTrackers = Array.isArray(data.customTrackers) ? data.customTrackers : [];
+  } catch (e) { /* keep the current settings */ }
 }
 
-const NETWORK_TRACKERS = [
-  { name: 'Google Tag Manager', icon: '🏷️', patterns: ['googletagmanager.com/gtm.js'], extractId: (url) => idFromQuery(url, 'id', /GTM-[A-Z0-9]+/) },
-  { name: 'Google Analytics 4', icon: '📊', patterns: ['googletagmanager.com/gtag/js', 'google-analytics.com/g/collect', 'analytics.google.com/g/collect'], extractId: (url) => idFromQuery(url, 'tid', /G-[A-Z0-9]+/) || idFromQuery(url, 'id', /G-[A-Z0-9]+/) },
-  { name: 'Google Ads', icon: '💰', patterns: ['googleadservices.com', 'googlesyndication.com', 'googleads.g.doubleclick.net', 'doubleclick.net'], extractId: (url) => idFromQuery(url, 'tid', /AW-[0-9]+/) || idFromQuery(url, 'id', /AW-[0-9]+/) || idFromPath(url, /\/pagead\/conversion\/(\d+)/) },
-  { name: 'Universal Analytics', icon: '📈', patterns: ['google-analytics.com/analytics.js', 'google-analytics.com/ga.js', 'google-analytics.com/collect'], extractId: (url) => idFromQuery(url, 'tid', /UA-[0-9]+-[0-9]+/) },
-  { name: 'Meta Pixel', icon: '👤', patterns: ['connect.facebook.net', 'facebook.com/tr'], extractId: (url) => idFromQuery(url, 'id', /\d{10,}/) },
-  { name: 'TikTok Pixel', icon: '🎵', patterns: ['analytics.tiktok.com'], extractId: (url) => idFromQuery(url, 'sdkid') || idFromQuery(url, 'pixel_code') },
-  { name: 'Microsoft Ads (UET)', icon: '🔷', patterns: ['bat.bing.com'], extractId: (url) => idFromQuery(url, 'ti', /\d+/) },
-  { name: 'LinkedIn Insight', icon: '💼', patterns: ['snap.licdn.com', 'px.ads.linkedin.com'], extractId: (url) => idFromQuery(url, 'pid', /\d+/) },
-  { name: 'Pinterest Tag', icon: '📌', patterns: ['pinimg.com/ct', 'ct.pinterest.com'], extractId: (url) => idFromQuery(url, 'tid', /\d+/) },
-  { name: 'Twitter/X Pixel', icon: '🐦', patterns: ['static.ads-twitter.com', 't.co/i/adsct', 'analytics.twitter.com'] },
-  { name: 'Snapchat Pixel', icon: '👻', patterns: ['sc-static.net/scevent', 'tr.snapchat.com'], extractId: (url) => idFromQuery(url, 'pid', /[a-f0-9-]{6,}/) },
-  { name: 'Hotjar', icon: '🔥', patterns: ['static.hotjar.com', 'script.hotjar.com', 'in.hotjar.com'], extractId: (url) => idFromPath(url, /hotjar-(\d+)/) },
-  { name: 'Microsoft Clarity', icon: '🔍', patterns: ['clarity.ms'], extractId: (url) => idFromPath(url, /clarity\.ms\/tag\/([a-z0-9]+)/i) },
-  { name: 'Plausible Analytics', icon: '🌿', patterns: ['plausible.io'] },
-  { name: 'Adobe Analytics', icon: '🔴', patterns: ['omtrdc.net', 'adobedtm.com', '2o7.net'] },
-  { name: 'HubSpot', icon: '🟠', patterns: ['js.hs-scripts.com', 'js.hsforms.net', 'api.hubspot.com', 'track.hubspot.com'], extractId: (url) => idFromPath(url, /hs-scripts\.com\/(\d+)/) },
-  { name: 'Segment', icon: '🟣', patterns: ['cdn.segment.com', 'api.segment.io'] },
-  { name: 'Criteo', icon: '🟡', patterns: ['static.criteo.net', 'dis.criteo.com'] },
-  { name: 'Taboola', icon: '📰', patterns: ['cdn.taboola.com', 'trc.taboola.com'] },
-  { name: 'Outbrain', icon: '📡', patterns: ['outbrain.com'] }
-];
+// Handlers wait for this, so that the events that wake the worker up don't get
+// processed with the default settings.
+let settingsReady = loadSettings();
 
-function matchNetworkTrackers(url) {
-  const matches = [];
-  for (const t of NETWORK_TRACKERS) {
-    if (t.patterns.some(p => url.includes(p))) {
-      let id = null;
-      if (t.extractId) { try { id = t.extractId(url); } catch (e) { id = null; } }
-      matches.push({ name: t.name, icon: t.icon, id });
-    }
+chrome.storage.onChanged.addListener(async (changes, area) => {
+  if (area !== 'sync' || !(changes.disabledDetectors || changes.customTrackers)) return;
+  settingsReady = loadSettings();
+  await settingsReady;
+  const removed = ((changes.customTrackers && changes.customTrackers.oldValue) || []).map((t) => t.name)
+    .filter((name) => !TRACKERS.some((t) => t.name === name) && !settings.customTrackers.some((t) => t.name === name));
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    const state = await getTabState(tab.id);
+    removed.forEach((name) => { delete state.networkTrackers[name]; });
+    updateTab(tab.id, state);
   }
-  for (const t of userOptions.customTrackers) {
-    if (t.pattern && url.includes(t.pattern)) matches.push({ name: t.name, icon: '🔧', id: null });
-  }
-  return matches;
-}
-
-// ============================================================
-// USER OPTIONS (options page) - which built-in detectors are disabled and
-// any custom domain patterns the user added. Cached in memory, refreshed on
-// chrome.storage.onChanged so an open tab picks up edits without reloading.
-// ============================================================
-const userOptions = { disabledDetectors: [], customTrackers: [] };
-
-function loadUserOptions() {
-  try {
-    chrome.storage.sync.get(['disabledDetectors', 'customTrackers'], (data) => {
-      if (chrome.runtime.lastError) return;
-      userOptions.disabledDetectors = Array.isArray(data.disabledDetectors) ? data.disabledDetectors : [];
-      userOptions.customTrackers = Array.isArray(data.customTrackers) ? data.customTrackers : [];
-    });
-  } catch (e) { /* ignore */ }
-}
-loadUserOptions();
-try {
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'sync' && (changes.disabledDetectors || changes.customTrackers)) loadUserOptions();
-  });
-} catch (e) { /* ignore */ }
-
-// ============================================================
-// COOKIE -> SERVICE MAPPING (moved here from content.js since only
-// background/extension pages can use chrome.cookies)
-// ============================================================
-const COOKIE_SERVICE_MAP = {
-  '_ga': 'Google Analytics', '_ga_': 'Google Analytics 4', '_gid': 'Google Analytics', '_gat': 'Google Analytics',
-  '_gcl_au': 'Google Ads', '_gcl_aw': 'Google Ads', '_gac_': 'Google Ads',
-  '_fbp': 'Meta/Facebook', '_fbc': 'Meta/Facebook', 'fr': 'Meta/Facebook',
-  '_ttp': 'TikTok', '_tt_enable_cookie': 'TikTok',
-  'MUID': 'Microsoft', '_uetsid': 'Microsoft Ads', '_uetvid': 'Microsoft Ads',
-  '_clck': 'Microsoft Clarity', '_clsk': 'Microsoft Clarity',
-  'li_sugr': 'LinkedIn', 'bcookie': 'LinkedIn', 'lidc': 'LinkedIn',
-  '_pin_unauth': 'Pinterest',
-  'IDE': 'Google DoubleClick', 'test_cookie': 'Google DoubleClick',
-  'NID': 'Google', '1P_JAR': 'Google', 'CONSENT': 'Google',
-  '_hjid': 'Hotjar', '_hjSessionUser': 'Hotjar', '_hjSession': 'Hotjar', '_hjAbsoluteSessionInProgress': 'Hotjar',
-  'hubspotutk': 'HubSpot', '__hssc': 'HubSpot', '__hssrc': 'HubSpot', '__hstc': 'HubSpot',
-  'CookieConsent': 'Cookiebot', 'OptanonConsent': 'OneTrust', 'OptanonAlertBoxClosed': 'OneTrust',
-  'eupubconsent-v2': 'IAB TCF v2', 'didomi_token': 'Didomi', 'uc_settings': 'Usercentrics',
-  'ajs_anonymous_id': 'Segment', 'mp_': 'Mixpanel', 'amplitude_id': 'Amplitude',
-  '_pk_id': 'Matomo', '_pk_ses': 'Matomo', 'crit': 'Criteo', 'cto_bundle': 'Criteo',
-  '__adroll': 'AdRoll', '_scid': 'Snapchat', 'sc_at': 'Snapchat',
-  'personalization_id': 'Twitter/X', 'guest_id': 'Twitter/X',
-  'YSC': 'YouTube', 'VISITOR_INFO1_LIVE': 'YouTube',
-  'wp-settings': 'WordPress', 'wordpress_logged_in': 'WordPress',
-  'PHPSESSID': 'PHP Session', 'JSESSIONID': 'Java Session', 'ASP.NET_SessionId': 'ASP.NET Session',
-  'cf_clearance': 'Cloudflare', '__cf_bm': 'Cloudflare'
-};
-
-function getServiceForCookie(name) {
-  if (COOKIE_SERVICE_MAP[name]) return COOKIE_SERVICE_MAP[name];
-  for (const [prefix, service] of Object.entries(COOKIE_SERVICE_MAP)) {
-    if (prefix.endsWith('_') && name.startsWith(prefix)) return service;
-  }
-  return null;
-}
-
-// Best-effort mapping of tracker -> the Consent Mode category it should
-// respect, used to flag "this tag fired while its own category was denied".
-// This is inherently approximate (real compliance rules vary by CMP/config,
-// and Google's Advanced Consent Mode can legitimately send cookieless pings
-// while denied) so the UI phrases it as a thing to verify, not a verdict.
-const TRACKER_CONSENT_CATEGORY = {
-  'Google Analytics 4': 'analytics_storage',
-  'Universal Analytics': 'analytics_storage',
-  'Google Ads': 'ad_storage',
-  'Meta Pixel': 'ad_storage',
-  'TikTok Pixel': 'ad_storage',
-  'Microsoft Ads (UET)': 'ad_storage',
-  'LinkedIn Insight': 'ad_storage',
-  'Pinterest Tag': 'ad_storage',
-  'Twitter/X Pixel': 'ad_storage',
-  'Snapchat Pixel': 'ad_storage',
-  'Hotjar': 'analytics_storage',
-  'Microsoft Clarity': 'analytics_storage',
-  'Matomo/Piwik': 'analytics_storage',
-  'Adobe Analytics': 'analytics_storage',
-  'HubSpot': 'analytics_storage',
-  'Segment': 'analytics_storage',
-  'Criteo': 'ad_storage',
-  'Taboola': 'ad_storage',
-  'Outbrain': 'ad_storage'
-};
-
-const DEFAULT_CONSENT_CATEGORIES = [
-  { key: 'ad_storage', label: 'Ad Storage', description: 'Enables storage for advertising' },
-  { key: 'analytics_storage', label: 'Analytics Storage', description: 'Enables storage for analytics' },
-  { key: 'ad_user_data', label: 'Ad User Data', description: 'User data for advertising' },
-  { key: 'ad_personalization', label: 'Ad Personalization', description: 'Personalized advertising' },
-  { key: 'functionality_storage', label: 'Functionality Storage', description: 'Enables functional storage' },
-  { key: 'personalization_storage', label: 'Personalization Storage', description: 'Enables personalization storage' }
-];
+});
 
 // ============================================================
 // PER-TAB STATE
 // ============================================================
-const tabState = new Map(); // tabId -> state
+const tabStates = new Map(); // tabId -> state
+const storageKey = (tabId) => 'tab_' + tabId;
 
-function freshTabState() {
-  return { frames: {}, networkTrackers: {}, networkTrackerHosts: {}, url: null, events: [], seenTrackers: [], seenWarnings: [], lastConsent: null, dataLayerEvents: [] };
+function createTabState(url, documentId) {
+  return {
+    url: url || null,
+    documentId: documentId || null, // the top-level document this state describes
+    frames: {},                     // frameId -> latest report from content.js
+    networkTrackers: {},            // tracker name -> [ids]
+    trackerHosts: {},               // hostname -> tracker name
+    openedAt: null,                 // when the user opened the page
+    startedAt: {},                  // tracker name -> when it was first seen
+    consentLog: [],                 // [{ ts, states }], oldest first; states as in effectiveStates
+    routes: [],                     // [{ ts, path }] of single-page navigations
+    dataLayerEvents: []
+  };
 }
 
 async function getTabState(tabId) {
-  if (tabState.has(tabId)) return tabState.get(tabId);
-  try {
-    const stored = await chrome.storage.session.get('tab_' + tabId);
-    const state = stored['tab_' + tabId] || freshTabState();
-    tabState.set(tabId, state);
-    return state;
-  } catch (e) {
-    const state = freshTabState();
-    tabState.set(tabId, state);
-    return state;
+  if (tabStates.has(tabId)) return tabStates.get(tabId);
+  let stored = null;
+  try { stored = (await chrome.storage.session.get(storageKey(tabId)))[storageKey(tabId)]; } catch (e) { /* start fresh */ }
+  // Another event may have loaded or reset this tab while we were waiting.
+  if (!tabStates.has(tabId)) tabStates.set(tabId, stored || createTabState());
+  return tabStates.get(tabId);
+}
+
+// Pages in the back/forward cache don't repeat their requests when the user
+// returns, so keep what was recorded for recently left documents.
+const leftDocuments = new Map(); // documentId -> state
+const MAX_LEFT_DOCUMENTS = 20;
+
+function switchDocument(tabId, url, documentId) {
+  const previous = tabStates.get(tabId);
+  if (previous && previous.documentId) {
+    leftDocuments.set(previous.documentId, previous);
+    if (leftDocuments.size > MAX_LEFT_DOCUMENTS) leftDocuments.delete(leftDocuments.keys().next().value);
   }
+  const state = leftDocuments.get(documentId) || createTabState(url, documentId);
+  leftDocuments.delete(documentId);
+  tabStates.set(tabId, state);
+  saveTabState(tabId);
+  return state;
 }
 
-function persistTabState(tabId, state) {
-  try { chrome.storage.session.set({ ['tab_' + tabId]: state }); } catch (e) { /* ignore */ }
+// Pages can fire dozens of events per second, so combine the writes.
+const saveTimers = new Map();
+function saveTabState(tabId) {
+  if (saveTimers.has(tabId)) return;
+  saveTimers.set(tabId, setTimeout(() => {
+    saveTimers.delete(tabId);
+    if (tabStates.has(tabId)) ignoreErrors(chrome.storage.session.set({ [storageKey(tabId)]: tabStates.get(tabId) }));
+  }, 250));
 }
 
-function resetTabState(tabId, url) {
-  const state = freshTabState();
-  state.url = url || null;
-  tabState.set(tabId, state);
-  persistTabState(tabId, state);
-}
+chrome.tabs.onRemoved.addListener((tabId) => {
+  clearTimeout(saveTimers.get(tabId));
+  saveTimers.delete(tabId);
+  tabStates.delete(tabId);
+  ignoreErrors(chrome.storage.session.remove(storageKey(tabId)));
+});
 
-// Debounced popup notification so bursts of webRequest hits don't spam messages
+// Tells the side panel to refresh. tabId null means that any tab may be affected.
+const changedTabs = new Set();
 let notifyTimer = null;
-function broadcastChange() {
+function notifyPanel(tabId) {
+  changedTabs.add(tabId);
   if (notifyTimer) return;
   notifyTimer = setTimeout(() => {
     notifyTimer = null;
-    try { chrome.runtime.sendMessage({ action: 'dataChanged' }).catch(() => {}); } catch (e) { /* ignore */ }
+    const tabIds = [...changedTabs];
+    changedTabs.clear();
+    ignoreErrors(chrome.runtime.sendMessage({ action: 'dataChanged', tabIds }));
   }, 400);
 }
 
 // ============================================================
-// NETWORK-BASED TRACKER DETECTION
+// NETWORK REQUESTS
 // ============================================================
-chrome.webRequest.onBeforeRequest.addListener(
-  (details) => {
-    if (details.tabId < 0) return;
-    const matches = matchNetworkTrackers(details.url);
-    if (!matches.length) return;
-    (async () => {
-      const state = await getTabState(details.tabId);
-      let changed = false;
-      matches.forEach(m => {
-        if (!state.networkTrackers[m.name]) {
-          state.networkTrackers[m.name] = { icon: m.icon, ids: [] };
-          changed = true;
-        }
-        if (m.id && !state.networkTrackers[m.name].ids.includes(m.id)) {
-          state.networkTrackers[m.name].ids.push(m.id);
-          changed = true;
-        }
-      });
-      // Remember which real hostnames belong to which tracker, scoped to
-      // just what actually fired on this page - used to pull in that
-      // tracker's own cookies (third-party) without ever blanket-fetching
-      // every cookie for a whole ad-tech domain we haven't actually seen.
-      try {
-        const host = new URL(details.url).hostname;
-        state.networkTrackerHosts = state.networkTrackerHosts || {};
-        if (!state.networkTrackerHosts[host]) {
-          state.networkTrackerHosts[host] = matches[0].name;
-          changed = true;
-        }
-      } catch (e) { /* ignore */ }
-      if (changed) {
-        persistTabState(details.tabId, state);
-        await processTabUpdate(details.tabId, state);
-        broadcastChange();
-      }
-    })();
-  },
-  { urls: ['<all_urls>'] }
-);
+chrome.webRequest.onBeforeRequest.addListener((details) => {
+  // Skip the page's own address (visiting outbrain.com is not being tracked by
+  // Outbrain) and pages that Chrome only prepares in the background.
+  if (details.tabId < 0 || details.type === 'main_frame') return;
+  if (details.documentLifecycle && details.documentLifecycle !== 'active') return;
+  recordRequest(details.tabId, details.url, details.timeStamp);
+}, { urls: ['http://*/*', 'https://*/*'] });
+
+async function recordRequest(tabId, url, ts) {
+  await settingsReady;
+  const matches = matchTrackerUrl(url, settings.customTrackers);
+  if (!matches.length) return;
+
+  const state = await getTabState(tabId);
+  let changed = false;
+  matches.forEach(({ name, id }) => {
+    // A request has an exact time; a script found on the page only a rough one.
+    if (!(state.startedAt[name] <= ts)) {
+      state.startedAt[name] = ts;
+      changed = true;
+    }
+    if (!state.networkTrackers[name]) {
+      state.networkTrackers[name] = [];
+      changed = true;
+    }
+    if (id && !state.networkTrackers[name].includes(id)) {
+      state.networkTrackers[name].push(id);
+      changed = true;
+    }
+  });
+  const host = new URL(url).hostname;
+  if (!state.trackerHosts[host]) {
+    state.trackerHosts[host] = matches[0].name;
+    changed = true;
+  }
+  if (changed) updateTab(tabId, state);
+}
 
 // ============================================================
-// NAVIGATION HANDLING
+// NAVIGATION
 // ============================================================
-
-// Real top-level navigation to a new document: start fresh.
 chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId !== 0) return;
-  resetTabState(details.tabId, details.url);
-  try { chrome.action.setBadgeText({ tabId: details.tabId, text: '' }); } catch (e) { /* ignore */ }
+  if (details.documentLifecycle && details.documentLifecycle !== 'active') return;
+  const state = tabStates.get(details.tabId);
+  // The page's first report can arrive before this event. Don't discard it.
+  if (state && details.documentId && state.documentId === details.documentId) return;
+  updateTab(details.tabId, switchDocument(details.tabId, details.url, details.documentId));
 });
 
-// SPA soft-navigation (History API route change): don't wipe state (scripts
-// already loaded are still active), just ask content scripts in the tab to
-// re-run DOM detection immediately instead of waiting for their next poll.
-chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
+// Route change inside a single-page app. The loaded scripts are still active,
+// so keep the state and ask the page to look again.
+chrome.webNavigation.onHistoryStateUpdated.addListener(async (details) => {
   if (details.frameId !== 0) return;
-  (async () => {
-    const state = await getTabState(details.tabId);
-    state.url = details.url;
-    persistTabState(details.tabId, state);
-  })();
-  try { chrome.tabs.sendMessage(details.tabId, { action: 'forceRecheck' }).catch(() => {}); } catch (e) { /* ignore */ }
-});
-
-chrome.tabs.onRemoved.addListener((tabId) => {
-  tabState.delete(tabId);
-  try { chrome.storage.session.remove('tab_' + tabId); } catch (e) { /* ignore */ }
+  ignoreErrors(chrome.tabs.sendMessage(details.tabId, { action: 'forceRecheck' }));
+  const state = await getTabState(details.tabId);
+  // Sites also use this to rewrite the query string, which isn't a new page.
+  const path = new URL(details.url).pathname;
+  if (state.url && new URL(state.url).pathname !== path) {
+    state.routes = [...state.routes, { ts: details.timeStamp, path }].slice(-MAX_LOG);
+  }
+  state.url = details.url;
+  saveTabState(details.tabId);
+  notifyPanel(details.tabId);
 });
 
 // ============================================================
-// COOKIES (real cookie jar, including httpOnly - document.cookie can't see those)
+// COOKIES
 // ============================================================
-const SAME_SITE_LABELS = { no_restriction: 'None', lax: 'Lax', strict: 'Strict', unspecified: '(default)' };
+const COOKIE_SERVICES = new Map(Object.entries({
+  _ga: 'Google Analytics', _gid: 'Google Analytics', _gat: 'Google Analytics',
+  _gcl_au: 'Google Ads', _gcl_aw: 'Google Ads',
+  _fbp: 'Meta', _fbc: 'Meta', fr: 'Meta',
+  _ttp: 'TikTok', _tt_enable_cookie: 'TikTok',
+  MUID: 'Microsoft', _uetsid: 'Microsoft Ads', _uetvid: 'Microsoft Ads',
+  _clck: 'Microsoft Clarity', _clsk: 'Microsoft Clarity',
+  li_sugr: 'LinkedIn', bcookie: 'LinkedIn', lidc: 'LinkedIn',
+  _pin_unauth: 'Pinterest',
+  IDE: 'Google DoubleClick', test_cookie: 'Google DoubleClick',
+  NID: 'Google', '1P_JAR': 'Google', CONSENT: 'Google',
+  _hjid: 'Hotjar', _hjAbsoluteSessionInProgress: 'Hotjar',
+  hubspotutk: 'HubSpot', __hssc: 'HubSpot', __hssrc: 'HubSpot', __hstc: 'HubSpot',
+  CookieConsent: 'Cookiebot', OptanonConsent: 'OneTrust', OptanonAlertBoxClosed: 'OneTrust',
+  'eupubconsent-v2': 'IAB TCF v2', didomi_token: 'Didomi', uc_settings: 'Usercentrics',
+  ajs_anonymous_id: 'Segment',
+  crit: 'Criteo', cto_bundle: 'Criteo',
+  _scid: 'Snapchat', sc_at: 'Snapchat',
+  personalization_id: 'Twitter/X', guest_id: 'Twitter/X',
+  YSC: 'YouTube', VISITOR_INFO1_LIVE: 'YouTube',
+  PHPSESSID: 'PHP session', JSESSIONID: 'Java session', 'ASP.NET_SessionId': 'ASP.NET session',
+  cf_clearance: 'Cloudflare', __cf_bm: 'Cloudflare'
+}));
 
-function formatExpiry(c) {
-  if (c.session || !c.expirationDate) return 'Session';
-  const ms = c.expirationDate * 1000 - Date.now();
-  if (ms <= 0) return 'Expired';
-  const days = ms / 86400000;
-  if (days < 1) return Math.ceil(ms / 3600000) + 'h';
-  if (days < 90) return Math.ceil(days) + 'd';
-  return Math.round(days / 365 * 10) / 10 + 'y';
+// Cookies whose name ends in a site, account or session ID.
+const COOKIE_PREFIXES = [
+  ['_ga_', 'Google Analytics 4'], ['_gat_', 'Google Analytics'], ['_gac_', 'Google Ads'],
+  ['_hjSession', 'Hotjar'], ['_pk_id', 'Matomo'], ['_pk_ses', 'Matomo'], ['mp_', 'Mixpanel'],
+  ['amplitude_id', 'Amplitude'], ['AMP_', 'Amplitude'], ['__adroll', 'AdRoll'],
+  ['wp-settings', 'WordPress'], ['wordpress_logged_in', 'WordPress']
+];
+
+function getCookieService(name) {
+  const prefix = COOKIE_PREFIXES.find(([start]) => name.startsWith(start));
+  return COOKIE_SERVICES.get(name) || (prefix ? prefix[1] : null);
 }
 
-function mapCookie(c, firstParty, trackerName) {
+const SAME_SITE_LABELS = { no_restriction: 'None', lax: 'Lax', strict: 'Strict', unspecified: 'not set' };
+
+function formatExpiry(cookie) {
+  if (cookie.session || !cookie.expirationDate) return 'when the browser closes';
+  const days = (cookie.expirationDate * 1000 - Date.now()) / 86400000;
+  if (days <= 0) return 'now';
+  if (days < 1) return 'in ' + Math.ceil(days * 24) + ' h';
+  if (days < 90) return 'in ' + Math.ceil(days) + ' days';
+  return 'in ' + Math.round(days / 30.4) + ' months';
+}
+
+function describeCookie(cookie, firstParty, trackerName) {
   return {
-    name: c.name,
-    value: c.value.length > 60 ? c.value.substring(0, 60) + '...' : c.value,
-    domain: c.domain,
-    httpOnly: c.httpOnly,
-    secure: c.secure,
-    sameSite: SAME_SITE_LABELS[c.sameSite] || c.sameSite,
-    expiry: formatExpiry(c),
+    name: cookie.name,
+    value: cookie.value.length > 60 ? cookie.value.slice(0, 60) + '…' : cookie.value,
+    domain: cookie.domain,
+    httpOnly: cookie.httpOnly,
+    secure: cookie.secure,
+    sameSite: SAME_SITE_LABELS[cookie.sameSite] || cookie.sameSite,
+    expiry: formatExpiry(cookie),
     firstParty,
-    service: getServiceForCookie(c.name) || trackerName || 'Unknown'
+    service: getCookieService(cookie.name) || trackerName || null
   };
 }
 
-async function getCookiesForTab(tabId, state) {
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!tab || !tab.url || !/^https?:/i.test(tab.url)) return [];
+async function getCookies(tabUrl, state) {
+  const seen = new Set();
+  const cookies = [];
+  const add = (cookie, firstParty, trackerName) => {
+    const key = [cookie.domain, cookie.path, cookie.name].join('|');
+    if (seen.has(key)) return;
+    seen.add(key);
+    cookies.push(describeCookie(cookie, firstParty, trackerName));
+  };
 
-    const firstPartyCookies = await chrome.cookies.getAll({ url: tab.url });
-    const seen = new Set(firstPartyCookies.map(c => c.domain + '|' + c.name + '|' + c.path));
-    const results = firstPartyCookies.map(c => mapCookie(c, true, null));
+  (await chrome.cookies.getAll({ url: tabUrl })).forEach((c) => add(c, true, null));
 
-    // Third-party cookies: only for hostnames we've actually observed
-    // firing on THIS page (state.networkTrackerHosts) - never a blanket
-    // fetch of every cookie for a whole ad-tech domain we haven't seen,
-    // which would pull in unrelated data (e.g. someone's Google sign-in
-    // cookies) that has nothing to do with this page.
-    const trackerHosts = (state && state.networkTrackerHosts) || {};
-    for (const host of Object.keys(trackerHosts)) {
-      try {
-        const cookies = await chrome.cookies.getAll({ domain: host });
-        cookies.forEach(c => {
-          const key = c.domain + '|' + c.name + '|' + c.path;
-          if (seen.has(key)) return;
-          seen.add(key);
-          results.push(mapCookie(c, false, trackerHosts[host]));
-        });
-      } catch (e) { /* ignore */ }
-    }
-
-    return results.sort((a, b) => {
-      if (a.firstParty !== b.firstParty) return a.firstParty ? -1 : 1;
-      if (a.service === 'Unknown' && b.service !== 'Unknown') return 1;
-      if (a.service !== 'Unknown' && b.service === 'Unknown') return -1;
-      return a.service.localeCompare(b.service);
-    });
-  } catch (e) {
-    return [];
+  // Third-party cookies: only for hosts that this page really contacted. Their
+  // parent domains matter (IDE is set on .doubleclick.net), but those also hold
+  // unrelated cookies such as the user's Google or Facebook login. So from a
+  // parent domain, only take cookies that are known to belong to a service.
+  for (const [host, trackerName] of Object.entries(state.trackerHosts)) {
+    const hostCookies = await chrome.cookies.getAll({ url: 'https://' + host + '/' }).catch(() => []);
+    hostCookies
+      .filter((c) => c.domain.replace(/^\./, '') === host || getCookieService(c.name))
+      .forEach((c) => add(c, false, trackerName));
   }
+
+  return cookies.sort((a, b) =>
+    (b.firstParty - a.firstParty) || (!a.service - !b.service) ||
+    (a.service || '').localeCompare(b.service || '') || a.name.localeCompare(b.name));
 }
 
-chrome.cookies.onChanged.addListener(() => {
-  // Cookie set/removed anywhere - cheap to just let the popup refresh if open.
-  broadcastChange();
-});
+chrome.cookies.onChanged.addListener(() => notifyPanel(null));
 
 // ============================================================
-// AGGREGATE SNAPSHOT
+// COMBINED VIEW OF A TAB
 // ============================================================
-
-// Pure merge of whatever is currently known about a tab - no side effects,
-// safe to call as often as needed (badge updates, event logging, renders).
-function computeMergedSnapshot(state) {
-  const trackerMap = new Map();
-  let consentStates = null;
-  let consentSource = null;
-  const cmpMap = new Map();
+function mergeFrames(state) {
+  const trackers = new Map();
+  const cmps = new Map();
+  let consent = null;
   let tcf = null;
 
-  const frameIds = Object.keys(state.frames).map(Number).sort((a, b) => a - b);
-  frameIds.forEach(frameId => {
-    const f = state.frames[frameId];
-    if (!f) return;
-    (f.detectedTrackers || []).forEach(t => {
-      const existing = trackerMap.get(t.name) || { name: t.name, icon: t.icon, ids: [], sources: [] };
-      (t.ids || []).forEach(id => { if (!existing.ids.includes(id)) existing.ids.push(id); });
-      if (!existing.sources.includes('script')) existing.sources.push('script');
-      trackerMap.set(t.name, existing);
-    });
-    (f.detectedCMPs || []).forEach(c => {
-      if (!cmpMap.has(c.name)) cmpMap.set(c.name, c);
-    });
-    // Prefer the top frame's consent reading; fall back to the first frame
-    // that actually resolved an explicit state.
-    const hasExplicit = f.consentStates && f.consentStates.some(c => c.state !== 'not set');
-    if (hasExplicit && (frameId === 0 || !consentStates)) {
-      consentStates = f.consentStates;
-      consentSource = f.consentSource || null;
-    }
-    if (f.tcf && !tcf) tcf = f.tcf;
-  });
+  const addTracker = (name, ids, source) => {
+    if (!trackers.has(name)) trackers.set(name, { name, ids: [], sources: [] });
+    const tracker = trackers.get(name);
+    ids.forEach((id) => { if (!tracker.ids.includes(id)) tracker.ids.push(id); });
+    if (!tracker.sources.includes(source)) tracker.sources.push(source);
+  };
 
-  if (!consentStates) {
-    const top = state.frames[0];
-    consentStates = (top && top.consentStates) || DEFAULT_CONSENT_CATEGORIES.map(c => ({ ...c, state: 'not set' }));
-    consentSource = (top && top.consentSource) || null;
+  // Top frame first: its consent state wins over the ones in iframes.
+  Object.keys(state.frames).map(Number).sort((a, b) => a - b).forEach((frameId) => {
+    const frame = state.frames[frameId];
+    (frame.detectedTrackers || []).forEach((t) => addTracker(t.name, t.ids || [], 'script'));
+    (frame.detectedCMPs || []).forEach((c) => { if (!cmps.has(c.name)) cmps.set(c.name, c); });
+    if (!consent && frame.consentSource) {
+      consent = {
+        source: frame.consentSource,
+        states: frame.consentStates,
+        effective: frame.effectiveStates || {},
+        conflicts: frame.consentConflicts || [],
+        changedAt: frame.consentChangedAt
+      };
+    }
+    tcf = tcf || frame.tcf;
+  });
+  Object.entries(state.networkTrackers).forEach(([name, ids]) => addTracker(name, ids, 'network'));
+  settings.disabledDetectors.forEach((name) => { trackers.delete(name); cmps.delete(name); });
+  return { trackers: [...trackers.values()], cmps: [...cmps.values()], consent, tcf };
+}
+
+// The verdict on one tracker:
+//   null          it isn't tied to a consent category
+//   'unknown'     the page sent no signal for its category
+//   'denied'      it runs although its category is denied
+//   'cookieless'  the same, but it may be sending pings without cookies, which
+//                 Google's advanced Consent Mode does on purpose
+//   'early'       allowed now, but it started before that
+//   'allowed'
+function judgeTracker(definition, startedAt, state, consent) {
+  const category = definition && definition.category;
+  if (!category) return null;
+  const history = state.consentLog.map((entry) => ({ ts: entry.ts, state: entry.states[category] })).filter((entry) => entry.state);
+  if (!history.length) return 'unknown';
+  if (definition.cookieless) {
+    // Google's tags follow Google Consent Mode, whatever the platform says.
+    const signal = consent && consent.states.find((c) => c.key === category);
+    return signal && signal.state === 'denied' ? 'cookieless' : 'allowed';
   }
+  if (history[history.length - 1].state === 'denied') return 'denied';
+  if (!startedAt) return 'allowed';
+  const wasAllowed = history.some((entry, i) => entry.state === 'granted' && entry.ts <= startedAt + CONSENT_GRACE_MS &&
+    (i === history.length - 1 || history[i + 1].ts > startedAt));
+  return wasAllowed ? 'allowed' : 'early';
+}
 
-  Object.entries(state.networkTrackers || {}).forEach(([name, info]) => {
-    const existing = trackerMap.get(name);
-    if (existing) {
-      if (!existing.sources.includes('network')) existing.sources.push('network');
-      (info.ids || []).forEach(id => { if (!existing.ids.includes(id)) existing.ids.push(id); });
-    } else {
-      trackerMap.set(name, { name, icon: info.icon, ids: (info.ids || []).slice(), sources: ['network'] });
-    }
-  });
+function summarize(state) {
+  const { trackers, cmps, consent, tcf } = mergeFrames(state);
+  const seconds = (ts) => (ts && state.openedAt ? Math.max(0, (ts - state.openedAt) / 1000) : null);
 
-  userOptions.disabledDetectors.forEach(name => { trackerMap.delete(name); cmpMap.delete(name); });
+  const detectedTrackers = trackers.map((tracker) => {
+    const definition = TRACKERS.find((t) => t.name === tracker.name);
+    const startedAt = state.startedAt[tracker.name];
+    return {
+      ...tracker,
+      category: (definition && definition.category) || null,
+      status: judgeTracker(definition, startedAt, state, consent),
+      startedAfter: seconds(startedAt)
+    };
+  }).sort((a, b) => a.startedAfter - b.startedAfter);
 
-  // Flag trackers that fired while their own consent category is denied -
-  // the classic "tag firing without consent" compliance issue.
-  const consentByKey = Object.fromEntries(consentStates.map(c => [c.key, c.state]));
-  trackerMap.forEach(t => {
-    const category = TRACKER_CONSENT_CATEGORY[t.name];
-    if (category && consentByKey[category] === 'denied') {
-      t.consentWarning = { category, label: CONSENT_LABELS[category] || category };
-    } else {
-      t.consentWarning = null;
-    }
-  });
+  const timeline = [
+    ...state.consentLog.map((entry) => ({ kind: 'consent', after: seconds(entry.ts), states: entry.states })),
+    ...state.routes.map((route) => ({ kind: 'route', after: seconds(route.ts), path: route.path })),
+    ...detectedTrackers.map((t) => ({ kind: 'tracker', after: t.startedAfter, name: t.name, ids: t.ids, status: t.status }))
+  ].filter((entry) => entry.after !== null).sort((a, b) => a.after - b.after);
 
   return {
-    detectedTrackers: Array.from(trackerMap.values()),
-    detectedCMPs: Array.from(cmpMap.values()),
-    consentStates,
-    consentSource,
-    tcf
+    detectedTrackers,
+    detectedCMPs: cmps,
+    consentStates: consent ? consent.states : CONSENT_CATEGORIES.map((c) => ({ ...c, state: 'not set' })),
+    consentSource: consent ? consent.source : null,
+    effectiveStates: consent ? consent.effective : {},
+    consentConflicts: consent ? consent.conflicts : [],
+    tcf,
+    timeline
   };
 }
 
-const CONSENT_LABELS = Object.fromEntries(DEFAULT_CONSENT_CATEGORIES.map(c => [c.key, c.label]));
-
-function pushEvent(state, kind, label) {
-  state.events = state.events || [];
-  state.events.unshift({ ts: Date.now(), kind, label });
-  if (state.events.length > 30) state.events.length = 30;
-}
-
-// Diffs the current merged snapshot against what this tab has shown before,
-// logging "new tracker" / "consent changed" events and updating the toolbar
-// badge. Called on every state-changing event (frame report, network hit),
-// not just when the panel asks for data, so the log/badge stay live even if
-// the panel isn't open.
-async function processTabUpdate(tabId, state) {
-  const snap = computeMergedSnapshot(state);
-  let changed = false;
-
-  state.seenTrackers = state.seenTrackers || [];
-  snap.detectedTrackers.forEach(t => {
-    if (!state.seenTrackers.includes(t.name)) {
-      state.seenTrackers.push(t.name);
-      pushEvent(state, 'tracker', `${t.icon} ${t.name} detected${t.sources.includes('network') && !t.sources.includes('script') ? ' (network)' : ''}`);
-      changed = true;
+// Call after every change to a tab's state. This also runs while the panel is
+// closed, so the timeline is complete when it opens.
+function updateTab(tabId, state) {
+  const { trackers, consent } = mergeFrames(state);
+  trackers.forEach((t) => { state.startedAt[t.name] = state.startedAt[t.name] || Date.now(); });
+  if (consent) {
+    const states = consent.effective;
+    const last = state.consentLog[state.consentLog.length - 1];
+    if (!last || JSON.stringify(last.states) !== JSON.stringify(states)) {
+      state.consentLog = [...state.consentLog, { ts: consent.changedAt || Date.now(), states }].slice(-MAX_LOG);
     }
-  });
-
-  if (state.lastConsent) {
-    snap.consentStates.forEach(c => {
-      const prev = state.lastConsent[c.key];
-      if (prev && prev !== c.state && c.state !== 'not set') {
-        pushEvent(state, 'consent', `${CONSENT_LABELS[c.key] || c.key}: ${prev} → ${c.state}`);
-        changed = true;
-      }
-    });
   }
-  state.lastConsent = Object.fromEntries(snap.consentStates.map(c => [c.key, c.state]));
 
-  state.seenWarnings = state.seenWarnings || [];
-  snap.detectedTrackers.forEach(t => {
-    const warnKey = t.name + '|' + (t.consentWarning ? t.consentWarning.category : '');
-    if (t.consentWarning && !state.seenWarnings.includes(warnKey)) {
-      state.seenWarnings.push(warnKey);
-      pushEvent(state, 'warning', `⚠️ ${t.name} active while ${t.consentWarning.label} is denied`);
-      changed = true;
-    }
-  });
+  const { detectedTrackers } = summarize(state);
+  const count = detectedTrackers.length;
+  const hasProblem = detectedTrackers.some((t) => t.status === 'denied');
+  ignoreErrors(chrome.action.setBadgeText({ tabId, text: count ? String(count) : '' }));
+  ignoreErrors(chrome.action.setBadgeBackgroundColor({ tabId, color: hasProblem ? BADGE_COLOR_PROBLEM : BADGE_COLOR }));
+  ignoreErrors(chrome.action.setBadgeTextColor({ tabId, color: '#ffffff' }));
 
-  if (changed) persistTabState(tabId, state);
-
-  const warningCount = snap.detectedTrackers.filter(t => t.consentWarning).length;
-  try {
-    const count = snap.detectedTrackers.length;
-    chrome.action.setBadgeText({ tabId, text: count ? String(count) : '' });
-    chrome.action.setBadgeBackgroundColor({ tabId, color: warningCount ? '#dc2626' : '#7c3aed' });
-  } catch (e) { /* ignore */ }
-
-  return snap;
+  saveTabState(tabId);
+  notifyPanel(tabId);
 }
 
-async function buildTabSnapshot(tabId) {
+async function getTabData(tabId) {
+  await settingsReady;
   const state = await getTabState(tabId);
-  const snap = await processTabUpdate(tabId, state);
-  const cookies = await getCookiesForTab(tabId, state);
-
+  const tab = await chrome.tabs.get(tabId);
   return {
-    detectedTrackers: snap.detectedTrackers,
-    detectedCMPs: snap.detectedCMPs,
-    consentStates: snap.consentStates,
-    consentSource: snap.consentSource,
-    tcf: snap.tcf,
-    cookies,
-    events: state.events || [],
-    dataLayerEvents: state.dataLayerEvents || [],
-    url: state.url,
-    timestamp: Date.now()
+    ...summarize(state),
+    cookies: await getCookies(tab.url, state),
+    dataLayerEvents: state.dataLayerEvents,
+    url: tab.url,
+    // No report from the page: it was opened before TagLens was installed or
+    // updated, or Chrome doesn't allow extensions on it.
+    needsReload: !state.frames[0],
+    isLoading: tab.status !== 'complete'
   };
 }
 
 // ============================================================
-// MESSAGE ROUTING
+// MESSAGES
 // ============================================================
+async function handleFrameDetection(message, sender) {
+  await settingsReady;
+  const tabId = sender.tab.id;
+  let state = await getTabState(tabId);
+  if (sender.frameId === 0 && sender.documentId) {
+    if (state.documentId && state.documentId !== sender.documentId) state = switchDocument(tabId, null, sender.documentId);
+    state.documentId = sender.documentId;
+  }
+  state.frames[sender.frameId] = message.payload;
+  if (sender.frameId === 0) {
+    state.openedAt = message.payload.pageOpenedAt;
+    // The address is updated by onHistoryStateUpdated, which logs the route.
+    state.url = state.url || message.payload.url;
+  }
+  updateTab(tabId, state);
+}
+
+async function handleDataLayerEvent(message, sender) {
+  await settingsReady; // same waiting order as handleFrameDetection
+  const event = message.payload;
+  if (JSON.stringify(event).length > MAX_DATALAYER_CHARS) event.params = { note: 'Too large to show' };
+  const state = await getTabState(sender.tab.id);
+  state.dataLayerEvents.unshift(event);
+  state.dataLayerEvents.length = Math.min(state.dataLayerEvents.length, MAX_DATALAYER_EVENTS);
+  saveTabState(sender.tab.id);
+  notifyPanel(sender.tab.id);
+}
+
+async function clearSiteData(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!/^https?:/i.test(tab.url || '')) throw new Error('Not a website');
+  // Chrome clears storage for this origin only, but cookies for the whole
+  // registrable domain (example.com and all of its subdomains).
+  await chrome.browsingData.remove(
+    { origins: [new URL(tab.url).origin] },
+    { cookies: true, cache: true, cacheStorage: true, fileSystems: true, indexedDB: true, localStorage: true, serviceWorkers: true }
+  );
+  // Not awaited: a page with a beforeunload prompt can keep this pending forever.
+  ignoreErrors(chrome.tabs.reload(tabId, { bypassCache: true }));
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || !message.action) return false;
+  if (!message) return false;
 
-  if (message.action === 'frameDetection') {
-    const tabId = sender && sender.tab && sender.tab.id;
-    if (tabId == null) return false;
-    const frameId = sender.frameId || 0;
-    (async () => {
-      const state = await getTabState(tabId);
-      state.frames[frameId] = message.payload || {};
-      if (frameId === 0 && message.payload && message.payload.url) {
-        state.url = message.payload.url;
-      }
-      persistTabState(tabId, state);
-      await processTabUpdate(tabId, state);
-      broadcastChange();
-    })();
-    return false;
-  }
-
-  if (message.action === 'getTabData') {
-    const tabId = message.tabId;
-    if (tabId == null) { sendResponse(null); return false; }
-    buildTabSnapshot(tabId).then(sendResponse).catch(() => sendResponse(null));
-    return true; // async
-  }
-
-  if (message.action === 'dataLayerEvent') {
-    const tabId = sender && sender.tab && sender.tab.id;
-    if (tabId == null || !message.payload) return false;
-    (async () => {
-      const state = await getTabState(tabId);
-      state.dataLayerEvents = state.dataLayerEvents || [];
-      state.dataLayerEvents.unshift(message.payload);
-      if (state.dataLayerEvents.length > 50) state.dataLayerEvents.length = 50;
-      persistTabState(tabId, state);
-      broadcastChange();
-    })();
-    return false;
-  }
-
-  if (message.action === 'clearSiteData') {
-    const tabId = message.tabId;
-    if (tabId == null) { sendResponse({ ok: false, error: 'no_tab' }); return false; }
-    (async () => {
-      try {
-        const tab = await chrome.tabs.get(tabId);
-        if (!tab || !tab.url || !/^https?:/i.test(tab.url)) {
-          sendResponse({ ok: false, error: 'not_http' });
-          return;
-        }
-        const origin = new URL(tab.url).origin;
-        // Only dataTypes documented to respect per-origin scoping - never mix
-        // in anything broader (history, downloads, ...) alongside `origins`.
-        await chrome.browsingData.remove(
-          { origins: [origin], since: 0 },
-          { cookies: true, cache: true, cacheStorage: true, fileSystems: true, indexedDB: true, localStorage: true, serviceWorkers: true, webSQL: true }
-        );
-        // A page keeps running with whatever it already loaded until it's
-        // reloaded - without this the clear looks like it did nothing. Fire
-        // this off without awaiting it: a page with its own beforeunload
-        // handler (or just a slow/stuck navigation) can make tabs.reload()
-        // hang indefinitely, and awaiting it here would block sendResponse
-        // forever - the button would look dead even though the clear itself
-        // already succeeded.
-        chrome.tabs.reload(tabId, { bypassCache: true }).catch(() => {});
-        broadcastChange();
-        sendResponse({ ok: true, origin });
-      } catch (e) {
-        sendResponse({ ok: false, error: String(e) });
-      }
-    })();
-    return true; // async
-  }
-
-  if (message.action === 'runPageCookiebotRead') {
-    const tabId = sender && sender.tab && sender.tab.id;
-    if (!tabId) { sendResponse({ consent: null, error: 'no_tab' }); return false; }
-    try {
-      chrome.scripting.executeScript({
-        target: { tabId: tabId, allFrames: false },
-        world: 'MAIN',
-        func: function () {
-          try {
-            var resolved = null;
-            if (window.Cookiebot) {
-              var cp = window.Cookiebot.consent;
-              if (typeof cp === 'function') {
-                try { resolved = cp(); } catch (e) { /* ignore */ }
-              } else if (cp && typeof cp === 'object') {
-                resolved = cp;
-              } else if (cp) {
-                var getters = ['getConsent', 'get', 'consent', 'getCookiebotConsent', 'getCookieConsent'];
-                for (var i = 0; i < getters.length; i++) {
-                  var name = getters[i];
-                  if (typeof cp[name] === 'function') {
-                    try { resolved = cp[name](); break; } catch (e) { /* ignore */ }
-                  }
-                }
-              }
-            }
-            try { return resolved ? JSON.parse(JSON.stringify(resolved)) : null; } catch (e) { return null; }
-          } catch (e) { return null; }
-        }
-      }, (results) => {
-        try {
-          if (!results || !results[0]) sendResponse({ consent: null });
-          else sendResponse({ consent: results[0].result || null });
-        } catch (err) { sendResponse({ consent: null }); }
-      });
-      return true; // async
-    } catch (e) {
-      sendResponse({ consent: null, error: String(e) });
-      return false;
+  // From content.js
+  if (message.action === 'frameDetection' || message.action === 'dataLayerEvent') {
+    const isShown = !sender.documentLifecycle || sender.documentLifecycle === 'active';
+    if (sender.tab && isShown && message.payload) {
+      if (message.action === 'frameDetection') handleFrameDetection(message, sender);
+      else handleDataLayerEvent(message, sender);
     }
+    return false;
   }
 
+  // From the side panel
+  if (message.action === 'getTabData') {
+    getTabData(message.tabId).then(sendResponse, () => sendResponse(null));
+    return true;
+  }
+  if (message.action === 'clearSiteData') {
+    clearSiteData(message.tabId).then(
+      () => sendResponse({ ok: true }),
+      (error) => sendResponse({ ok: false, error: String(error) })
+    );
+    return true;
+  }
   return false;
 });

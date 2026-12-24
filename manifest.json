@@ -1,11 +1,13 @@
 {
   "manifest_version": 3,
   "name": "TagLens",
-  "version": "1.1.0",
-  "description": "Instantly see tracking scripts, consent management tools, consent states, and cookies on any webpage.",
-  "permissions": ["activeTab", "scripting", "cookies", "tabs", "webRequest", "webNavigation", "storage", "sidePanel", "browsingData"],
+  "version": "1.2.0",
+  "description": "See the tracking scripts, consent tools, consent states and cookies on any webpage.",
+  "minimum_chrome_version": "114",
+  "permissions": ["cookies", "webRequest", "webNavigation", "storage", "sidePanel", "browsingData"],
   "host_permissions": ["<all_urls>"],
   "action": {
+    "default_title": "Open TagLens",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",
@@ -36,7 +38,7 @@
     },
     {
       "matches": ["<all_urls>"],
-      "js": ["content.js"],
+      "js": ["trackers.js", "content.js"],
       "run_at": "document_start",
       "all_frames": true
     }

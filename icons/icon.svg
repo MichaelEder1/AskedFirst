@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke-linecap="round">
+  <!-- Source of the PNG icons: a fine lens over one dot, in the panel's two
+       consent colors, chosen to work on light and dark toolbars. -->
+  <circle cx="6.8" cy="6.8" r="5.4" stroke="#4d84d6" stroke-width="1.5"/>
+  <path d="M10.8 10.8l3.9 3.9" stroke="#4d84d6" stroke-width="1.7"/>
+  <circle cx="6.8" cy="6.8" r="1.9" fill="#dc5b48"/>
+</svg>

@@ -1,266 +1,378 @@
 // TagLens - Main-world bridge
 //
-// Content scripts run in an "isolated world": they share the DOM with the
-// page, but NOT its JavaScript globals. window.dataLayer, window.UC_UI,
-// window.Didomi, window.klaro, google_tag_data.ics etc. that the page sets
-// are invisible to content.js even though they clearly exist on the page
-// (confirmed empirically - this is why consent-state detection was
-// returning "not set" for everything except Cookiebot, which already used
-// a MAIN-world injection to read Cookiebot.consent).
+// Content scripts run in an "isolated world": they share the page's DOM but not
+// its JavaScript globals. window.dataLayer, window.Cookiebot, window.UC_UI and
+// so on are invisible to content.js, so this script runs in the page's own
+// context ("world": "MAIN" in manifest.json), reads them, and relays the result
+// as CustomEvents on `window`.
 //
-// This script is declared with "world": "MAIN" in manifest.json so it runs
-// in the page's own JS context. It reads exactly the globals content.js
-// needs and relays them via CustomEvents on `window`, which DOM events can
-// cross the isolated/main world boundary safely.
+// Everything here runs inside other people's pages: never throw, never change
+// what the page sees, and keep the work small.
 (function () {
   'use strict';
 
-  // A blanket JSON.parse(JSON.stringify(v)) drops the ENTIRE entry the
-  // moment anything inside it isn't cleanly serializable - and real
-  // dataLayer pushes routinely contain functions (callbacks), DOM nodes, or
-  // circular references (a nested object pointing back at window, an
-  // element, etc). Walk it by hand instead so one awkward value doesn't
-  // erase an otherwise-useful push from the debug feed.
-  function safeClone(v, seen, depth) {
-    seen = seen || new WeakSet();
-    depth = depth || 0;
-    if (v === null || v === undefined) return null;
-    const t = typeof v;
-    if (t === 'string') return v.length > 500 ? v.slice(0, 500) + '…' : v;
-    if (t === 'number' || t === 'boolean') return v;
-    if (t === 'function') return '[Function]';
-    if (t !== 'object') return String(v);
+  // Tags and consent signals mostly arrive while the page loads, and their order
+  // matters there, so look more often at first.
+  const LOADING_MS = 15000;
+  const DATALAYER_POLL_MS = { loading: 50, later: 500 };
+  const SNAPSHOT_POLL_MS = { loading: 250, later: 1000 };
+  const TCF_POLL_MS = 500;
+  const TCF_MAX_TRIES = 60;
 
-    if (depth >= 6) return Array.isArray(v) ? '[Array]' : '[Object]';
-    if (seen.has(v)) return '[Circular]';
+  function poll(callback, { loading, later }) {
+    const timer = setInterval(callback, loading);
+    setTimeout(() => {
+      clearInterval(timer);
+      setInterval(callback, later);
+    }, LOADING_MS);
+  }
 
-    if (typeof Node !== 'undefined' && v instanceof Node) return '[DOMNode]';
-    if (typeof Window !== 'undefined' && v instanceof Window) return '[Window]';
+  function emit(type, detail) {
+    try { window.dispatchEvent(new CustomEvent('TagLens:' + type, { detail })); } catch (e) { /* ignore */ }
+  }
 
-    seen.add(v);
+  // Reads a page global. An element with id="klaro" also shows up as
+  // window.klaro, so DOM nodes and collections don't count.
+  function pageGlobal(name) {
     try {
-      if (Array.isArray(v)) {
-        return v.slice(0, 50).map((item) => safeClone(item, seen, depth + 1));
-      }
-      const out = {};
+      const value = window[name];
+      if (!value || value instanceof Node || value instanceof HTMLCollection || value instanceof Window) return null;
+      return value;
+    } catch (e) { return null; }
+  }
+
+  // ============================================================
+  // dataLayer
+  // ============================================================
+
+  // Real pushes contain functions, DOM nodes and circular references, which
+  // JSON.stringify would reject outright, so walk the value by hand. The node
+  // budget matters: this runs inside the page's own push() call, and a depth
+  // limit alone still allows millions of nodes.
+  const CLONE_MAX_NODES = 400;
+  const CLONE_MAX_DEPTH = 6;
+  const CLONE_MAX_KEYS = 50;
+  const CLONE_MAX_STRING = 500;
+
+  function safeClone(root) {
+    const ancestors = new WeakSet();
+    let budget = CLONE_MAX_NODES;
+
+    function clone(value, depth) {
+      if (value === null || value === undefined) return null;
+      const type = typeof value;
+      if (type === 'string') return value.length > CLONE_MAX_STRING ? value.slice(0, CLONE_MAX_STRING) + '…' : value;
+      if (type === 'number' || type === 'boolean') return value;
+      if (type === 'function') return '[Function]';
+      if (type !== 'object') return String(value);
+      if (value instanceof Node) return '[DOMNode]';
+      if (value instanceof Window) return '[Window]';
+      if (value instanceof Date) return isNaN(value) ? '[Invalid date]' : value.toISOString();
+      if (ancestors.has(value)) return '[Circular]';
+      if (depth >= CLONE_MAX_DEPTH) return Array.isArray(value) ? '[Array]' : '[Object]';
+
+      ancestors.add(value);
+      const isArray = Array.isArray(value);
+      const out = isArray ? [] : {};
       let count = 0;
-      for (const key in v) {
-        if (count >= 50) break;
+      for (const key in value) {
+        if (count >= CLONE_MAX_KEYS || budget <= 0) break;
+        count++;
+        budget--;
         try {
-          out[key] = safeClone(v[key], seen, depth + 1);
-          count++;
-        } catch (e) { /* skip unreadable property */ }
+          const copy = clone(value[key], depth + 1);
+          if (isArray) out.push(copy); else out[key] = copy;
+        } catch (e) { /* unreadable property */ }
       }
+      ancestors.delete(value);
       return out;
-    } catch (e) {
-      return null;
-    } finally {
-      seen.delete(v);
+    }
+
+    try { return clone(root, 0); } catch (e) { return null; }
+  }
+
+  // Remember the entries themselves instead of the array length: GTM trims old
+  // entries from the front, and a length check then mistakes everything left
+  // for new.
+  const relayedEntries = new WeakSet();
+
+  // `at` is when the entry was pushed. For entries and states found by polling,
+  // it is the time of the previous look: they came after that, and assuming the
+  // earliest time keeps a tag from being blamed for starting before consent.
+  function relayEntry(entry, at) {
+    if (!entry || typeof entry !== 'object') return;
+    relayedEntries.add(entry);
+    const copy = safeClone(entry);
+    if (copy) emit('dataLayerEntry', { entry: copy, at });
+    // Google's own state changes as soon as this push is processed.
+    if (entry[0] === 'consent') setTimeout(() => sendSnapshot({ at }), 0);
+  }
+
+  function relayUnseenEntries(layer, at) {
+    for (let i = 0; i < layer.length; i++) {
+      const entry = layer[i];
+      if (entry && typeof entry === 'object' && !relayedEntries.has(entry)) relayEntry(entry, at);
     }
   }
 
-  function dispatchEntry(entry) {
-    const clone = safeClone(entry);
-    if (clone === null) return;
-    try { window.dispatchEvent(new CustomEvent('TagLens:dataLayerEntry', { detail: clone })); } catch (e) { /* ignore */ }
+  let hookedLayer = null;
+  let lastLayerCheck = Date.now();
+
+  function watchDataLayer() {
+    const previousCheck = lastLayerCheck;
+    lastLayerCheck = Date.now();
+    try {
+      const layer = window.dataLayer;
+      if (!Array.isArray(layer)) return;
+      relayUnseenEntries(layer, previousCheck); // also catches pushes that bypassed the hook
+      if (layer === hookedLayer) return;
+
+      hookedLayer = layer;
+      const originalPush = layer.push;
+      // Not enumerable, so a page that loops over dataLayer with for...in
+      // doesn't come across it.
+      Object.defineProperty(layer, 'push', {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: function () {
+          for (let i = 0; i < arguments.length; i++) relayEntry(arguments[i], Date.now());
+          return originalPush.apply(this, arguments);
+        }
+      });
+    } catch (e) { /* ignore */ }
   }
 
-  // ---- dataLayer relay: forward every push (historical + future) as-is,
-  // content.js already knows how to parse these into consent categories. ----
-  function hookDataLayer() {
-    if (window.dataLayer && Array.isArray(window.dataLayer)) {
-      window.dataLayer.forEach(dispatchEntry);
-      // Shared with the interval fallback below - the patched push must
-      // keep this in sync too, otherwise the interval sees "new" entries
-      // that were already dispatched by the patch and reports them twice.
-      let lastLen = window.dataLayer.length;
-      try {
-        const origPush = window.dataLayer.push.bind(window.dataLayer);
-        if (!origPush.__taglensPatched) {
-          const patched = function () {
-            const args = Array.prototype.slice.call(arguments);
-            const res = origPush.apply(window.dataLayer, args);
-            args.forEach(dispatchEntry);
-            lastLen = window.dataLayer.length;
-            return res;
-          };
-          patched.__taglensPatched = true;
-          window.dataLayer.push = patched;
-        }
-      } catch (e) { /* ignore */ }
+  // ============================================================
+  // Consent state
+  // ============================================================
 
-      // Catch entries pushed via a reference that bypassed our patch, or a
-      // wholesale array replacement.
-      setInterval(() => {
-        try {
-          if (!window.dataLayer || !Array.isArray(window.dataLayer)) { lastLen = 0; return; }
-          const len = window.dataLayer.length;
-          if (len > lastLen) {
-            for (let i = lastLen; i < len; i++) dispatchEntry(window.dataLayer[i]);
-          } else if (len < lastLen) {
-            window.dataLayer.forEach(dispatchEntry);
-          }
-          lastLen = len;
-        } catch (e) { /* ignore */ }
-      }, 500);
-      return true;
-    }
-    let tries = 0;
-    const intv = setInterval(() => {
-      tries++;
-      if (window.dataLayer && Array.isArray(window.dataLayer)) { clearInterval(intv); hookDataLayer(); }
-      else if (tries > 40) clearInterval(intv);
-    }, 250);
-    return false;
+  // Google's own resolved Consent Mode state. It already accounts for regions,
+  // for update-over-default order, and for consent templates that never touch
+  // the dataLayer, so it is the most reliable source there is.
+  function readGoogleConsent() {
+    const data = pageGlobal('google_tag_data');
+    const entries = data && data.ics && data.ics.entries;
+    if (!entries) return null;
+    const values = {};
+    Object.keys(entries).forEach((key) => {
+      const entry = entries[key] || {};
+      const value = typeof entry.update === 'boolean' ? entry.update : entry.default;
+      if (typeof value === 'boolean') values[key] = value;
+    });
+    return Object.keys(values).length ? values : null;
   }
 
-  // ---- CMP API snapshot: everything content.js's per-CMP consent branches
-  // need, computed here (where the APIs actually exist) instead of guessed
-  // at from the isolated world. ----
-  function computeCmpSnapshot() {
-    const out = {};
-
-    try {
-      if (window.UC_UI && typeof window.UC_UI.getServices === 'function') {
-        const services = window.UC_UI.getServices();
-        if (Array.isArray(services)) {
-          let hasAnalytics = false, hasMarketing = false, hasPreferences = false;
-          services.forEach(s => {
-            if (s && (s.consent === true || s.status === 'ACCEPTED')) {
-              if (s.categorySlug === 'analytics') hasAnalytics = true;
-              if (s.categorySlug === 'marketing') hasMarketing = true;
-              if (s.categorySlug === 'preferences') hasPreferences = true;
-            }
-          });
-          out.usercentrics = { hasAnalytics, hasMarketing, hasPreferences };
-        }
-      }
-    } catch (e) { /* ignore */ }
-
-    try {
-      if (window.Didomi && typeof window.Didomi.getUserConsentStatusForPurpose === 'function') {
-        out.didomi = {
-          analytics: window.Didomi.getUserConsentStatusForPurpose('analytics') === true,
-          marketing: window.Didomi.getUserConsentStatusForPurpose('marketing') === true,
-          functional: window.Didomi.getUserConsentStatusForPurpose('functional') === true
-        };
-      }
-    } catch (e) { /* ignore */ }
-
-    try {
-      if (window.klaro && typeof window.klaro.getCookieConsents === 'function') {
-        const consents = window.klaro.getCookieConsents();
-        if (consents && typeof consents === 'object') {
-          let hasAnalytics = false, hasMarketing = false, hasRequired = false;
-          Object.keys(consents).forEach(key => {
-            if (consents[key] === true) {
-              const k = key.toLowerCase();
-              if (k.includes('analytics') || k.includes('google')) hasAnalytics = true;
-              if (k.includes('marketing') || k.includes('facebook') || k.includes('ads')) hasMarketing = true;
-              if (k.includes('required') || k.includes('necessary')) hasRequired = true;
-            }
-          });
-          out.klaro = { hasAnalytics, hasMarketing, hasRequired };
-        }
-      }
-    } catch (e) { /* ignore */ }
-
-    try {
-      const groupsRaw = window.OnetrustActiveGroups || window.OptanonActiveGroups;
-      if (groupsRaw) {
-        out.oneTrustGroups = String(groupsRaw).split(',').filter(Boolean);
-      }
-    } catch (e) { /* ignore */ }
-
-    try {
-      if (window.google_tag_data && window.google_tag_data.ics && window.google_tag_data.ics.entries) {
-        const entries = window.google_tag_data.ics.entries;
-        const ics = {};
-        Object.keys(entries).forEach(key => {
-          const entry = entries[key];
-          if (entry && typeof entry.update !== 'undefined') ics[key] = !!entry.update;
-          else if (entry && typeof entry.default !== 'undefined') ics[key] = !!entry.default;
-        });
-        if (Object.keys(ics).length) out.googleTagDataIcs = ics;
-      }
-    } catch (e) { /* ignore */ }
-
-    out.presence = {
-      Cookiebot: !!window.Cookiebot,
-      UC_UI: !!window.UC_UI,
-      Didomi: !!window.Didomi || !!window.didomiConfig,
-      klaro: !!window.klaro || !!window.klaroConfig,
-      OneTrust: !!window.OneTrust || !!window.OptanonActiveGroups,
-      truste: !!window.truste,
-      ckyStore: !!window.ckyStore,
-      _iub: !!window._iub,
-      complianz: !!window.complianz,
-      BorlabsCookie: !!window.BorlabsCookie,
-      Osano: !!window.Osano,
-      CookieInformation: !!window.CookieInformation,
-      Termly: !!window.Termly,
-      CookieFirst: !!window.CookieFirst
+  // Translates a consent platform's own categories into Google's. A category
+  // that the platform doesn't have stays undefined: it is unknown, not denied.
+  function toConsentMode({ analytics, marketing, functional, personalization }) {
+    return {
+      ad_storage: marketing,
+      analytics_storage: analytics,
+      ad_user_data: marketing,
+      ad_personalization: marketing,
+      functionality_storage: functional,
+      personalization_storage: personalization
     };
-
-    return out;
   }
 
-  // ---- IAB TCF v2 (__tcfapi): the standardized consent API most EU CMPs
-  // implement (OneTrust, Didomi, Cookiebot, Usercentrics, Quantcast,
-  // Consentmanager, ...). addEventListener fires immediately with the
-  // current state and again on every consent change - no polling needed
-  // once registered. Decoding is handled by the CMP itself; we just relay
-  // the already-decoded TCData.
-  function tryTcf(tries) {
-    tries = tries || 0;
+  // Folds [category, granted] pairs: granted if any service in it is granted.
+  function foldCategories(pairs, matchers) {
+    const result = {};
+    pairs.forEach(([category, granted]) => {
+      Object.keys(matchers).forEach((key) => {
+        if (matchers[key].test(category)) result[key] = result[key] === true || granted === true;
+      });
+    });
+    return result;
+  }
+
+  const USERCENTRICS_CATEGORIES = {
+    analytics: /analytic|statistic|performance/i,
+    marketing: /marketing|advertis/i,
+    functional: /functional|preference/i,
+    personalization: /functional|preference|personali/i
+  };
+
+  // Usercentrics v3 only answers asynchronously, so keep its latest answer.
+  let usercentricsServices = null;
+
+  function refreshUsercentrics() {
+    const cmp = pageGlobal('__ucCmp');
+    if (!cmp || typeof cmp.getConsentDetails !== 'function') return;
+    Promise.resolve(cmp.getConsentDetails()).then((details) => {
+      usercentricsServices = Object.values((details && details.services) || {})
+        .map((s) => [String(s.category || ''), !!(s.consent && s.consent.given)]);
+    }).catch(() => {});
+  }
+
+  const CMP_READERS = {
+    Cookiebot() {
+      const cookiebot = pageGlobal('Cookiebot');
+      const consent = cookiebot && cookiebot.consent;
+      if (!consent || typeof consent !== 'object') return null;
+      return toConsentMode({
+        analytics: !!consent.statistics,
+        marketing: !!consent.marketing,
+        functional: !!consent.preferences,
+        personalization: !!consent.preferences
+      });
+    },
+
+    Usercentrics() {
+      const ui = pageGlobal('UC_UI');
+      let pairs = null;
+      if (ui && typeof ui.getServicesBaseInfo === 'function') {
+        const services = ui.getServicesBaseInfo();
+        if (Array.isArray(services) && services.length) {
+          pairs = services.map((s) => [String(s.categorySlug || ''), !!(s.consent && s.consent.status)]);
+        }
+      }
+      pairs = pairs || usercentricsServices;
+      return pairs && toConsentMode(foldCategories(pairs, USERCENTRICS_CATEGORIES));
+    },
+
+    Didomi() {
+      const didomi = pageGlobal('Didomi');
+      if (!didomi) return null;
+      const status = typeof didomi.getCurrentUserStatus === 'function' ? didomi.getCurrentUserStatus() : null;
+      const read = (purpose) => {
+        if (status && status.purposes) {
+          return status.purposes[purpose] ? status.purposes[purpose].enabled === true : undefined;
+        }
+        return typeof didomi.getUserConsentStatusForPurpose === 'function'
+          ? didomi.getUserConsentStatusForPurpose(purpose) : undefined;
+      };
+      const functional = read('functional');
+      return toConsentMode({
+        analytics: read('analytics'), marketing: read('marketing'), functional, personalization: functional
+      });
+    },
+
+    Klaro() {
+      const klaro = pageGlobal('klaro');
+      if (!klaro || typeof klaro.getManager !== 'function') return null;
+      const manager = klaro.getManager();
+      // Before the visitor decides, `consents` only holds the site's defaults.
+      if (!manager || !manager.confirmed || !manager.consents) return null;
+      return toConsentMode(foldCategories(Object.entries(manager.consents), {
+        analytics: /analytic|statistic|matomo|hotjar|clarity/i,
+        marketing: /marketing|facebook|meta-?pixel|(^|[^a-z])ads?([^a-z]|$)/i,
+        functional: /functional|preference/i,
+        personalization: /functional|preference|personali/i
+      }));
+    },
+
+    OneTrust() {
+      const raw = pageGlobal('OnetrustActiveGroups') || pageGlobal('OptanonActiveGroups');
+      const groups = raw ? String(raw).split(',').filter(Boolean) : [];
+      // The standard IDs are C0001 to C0004, or 1 to 4 on older accounts. Sites
+      // can define others, but then their meaning is unknown.
+      if (!groups.some((g) => /^(?:C000)?[1-4]$/.test(g))) return null;
+      const isActive = (number) => groups.includes('C000' + number) || groups.includes(number);
+      return toConsentMode({ analytics: isActive('2'), functional: isActive('3'), marketing: isActive('4') });
+    }
+  };
+
+  function readCmpConsent() {
+    for (const source of Object.keys(CMP_READERS)) {
+      try {
+        const values = CMP_READERS[source]();
+        if (values && Object.values(values).some((v) => typeof v === 'boolean')) return { source, values };
+      } catch (e) { /* the platform isn't ready yet */ }
+    }
+    return null;
+  }
+
+  // ============================================================
+  // Trackers and consent platforms that are visible as page globals
+  // ============================================================
+
+  // Only globals that exist once the tag's own code has run. Queue stubs such
+  // as window.uetq or window.fbq prove nothing: pages create them before
+  // consent, and they stay there when the tag never loads.
+  function readLoadedTrackers() {
+    const found = [];
+    const add = (name, id) => found.push({ name, id: id || null });
+
+    try {
+      Object.keys(pageGlobal('google_tag_manager') || {}).forEach((key) => {
+        if (/^GTM-[A-Z0-9]+$/.test(key)) add('Google Tag Manager', key);
+        else if (/^G-[A-Z0-9]+$/.test(key)) add('Google Analytics 4', key);
+        else if (/^AW-\d+$/.test(key)) add('Google Ads', key);
+      });
+    } catch (e) { /* ignore */ }
+    try {
+      const fbq = pageGlobal('fbq');
+      if (fbq && typeof fbq.getState === 'function') {
+        (fbq.getState().pixels || []).forEach((pixel) => add('Meta Pixel', String(pixel.id)));
+      }
+    } catch (e) { /* ignore */ }
+    if (pageGlobal('Matomo') || pageGlobal('Piwik')) add('Matomo/Piwik');
+    if (pageGlobal('_satellite')) add('Adobe Tags');
+    return found;
+  }
+
+  // Keep in sync with the `globals` of CMP_PLATFORMS in trackers.js. That file
+  // can't be loaded here: it would add its own globals to the page.
+  const CMP_GLOBALS = ['Cookiebot', 'UC_UI', '__ucCmp', 'OneTrust', 'OptanonActiveGroups', 'Didomi', 'didomiConfig',
+    'truste', 'ckyStore', '_iub', 'complianz', 'BorlabsCookie', 'klaro', 'klaroConfig', 'Osano', 'CookieInformation',
+    'Termly', 'CookieFirst', '_sp_'];
+
+  let lastSnapshot = '';
+  let lastSnapshotCheck = Date.now();
+
+  function sendSnapshot({ force, at } = {}) {
+    const previousCheck = lastSnapshotCheck;
+    lastSnapshotCheck = Date.now();
+    try {
+      refreshUsercentrics();
+      const snapshot = {
+        googleConsent: readGoogleConsent(),
+        cmpConsent: readCmpConsent(),
+        cmpGlobals: CMP_GLOBALS.filter((name) => pageGlobal(name)),
+        trackers: readLoadedTrackers()
+      };
+      const signature = JSON.stringify(snapshot);
+      if (!force && signature === lastSnapshot) return;
+      lastSnapshot = signature;
+      emit('snapshot', { ...snapshot, at: at || previousCheck });
+    } catch (e) { /* ignore */ }
+  }
+
+  // ============================================================
+  // IAB TCF v2
+  // ============================================================
+
+  // addEventListener answers at once with the current state and again on every
+  // change, so there is no polling after it has been registered.
+  function watchTcf(tries) {
     if (typeof window.__tcfapi !== 'function') {
-      if (tries < 40) setTimeout(() => tryTcf(tries + 1), 250);
+      if (tries < TCF_MAX_TRIES) setTimeout(() => watchTcf(tries + 1), TCF_POLL_MS);
       return;
     }
     try {
-      window.__tcfapi('addEventListener', 2, function (tcData, success) {
+      window.__tcfapi('addEventListener', 2, (tcData, success) => {
         try {
           if (!success || !tcData) return;
-          const purposeConsents = (tcData.purpose && tcData.purpose.consents) || {};
-          const vendorConsents = (tcData.vendor && tcData.vendor.consents) || {};
-          const vendorIds = Object.keys(vendorConsents);
-          window.dispatchEvent(new CustomEvent('TagLens:tcfData', {
-            detail: {
-              tcString: typeof tcData.tcString === 'string' ? tcData.tcString : null,
-              gdprApplies: !!tcData.gdprApplies,
-              cmpId: tcData.cmpId || null,
-              eventStatus: tcData.eventStatus || null,
-              purposeConsents: safeClone(purposeConsents) || {},
-              vendorGranted: vendorIds.filter(id => vendorConsents[id]).length,
-              vendorTotal: vendorIds.length
-            }
-          }));
+          const vendors = Object.values((tcData.vendor && tcData.vendor.consents) || {});
+          emit('tcfData', {
+            gdprApplies: !!tcData.gdprApplies,
+            cmpId: tcData.cmpId || null,
+            purposeConsents: safeClone((tcData.purpose && tcData.purpose.consents) || {}),
+            vendorGranted: vendors.filter(Boolean).length,
+            vendorTotal: vendors.length
+          });
         } catch (e) { /* ignore */ }
       });
     } catch (e) { /* ignore */ }
   }
-  tryTcf();
 
-  let lastCmpSignature = '';
-  function dispatchCmpSnapshotIfChanged() {
-    try {
-      const snap = computeCmpSnapshot();
-      const sig = JSON.stringify(snap);
-      if (sig !== lastCmpSignature) {
-        lastCmpSignature = sig;
-        window.dispatchEvent(new CustomEvent('TagLens:cmpSnapshot', { detail: snap }));
-      }
-    } catch (e) { /* ignore */ }
-  }
+  // content.js loads after this script and asks for the current state then.
+  window.addEventListener('TagLens:requestSnapshot', () => sendSnapshot({ force: true }));
 
-  hookDataLayer();
-  dispatchCmpSnapshotIfChanged();
-  setInterval(dispatchCmpSnapshotIfChanged, 1000);
-
-  // Let content.js ask for an immediate fresh read (e.g. right after it
-  // attaches its listeners, so it doesn't have to wait for the next tick).
-  window.addEventListener('TagLens:requestSnapshot', () => {
-    lastCmpSignature = ''; // force a re-dispatch even if unchanged
-    dispatchCmpSnapshotIfChanged();
-  });
+  watchDataLayer();
+  watchTcf(0);
+  poll(watchDataLayer, DATALAYER_POLL_MS);
+  poll(sendSnapshot, SNAPSHOT_POLL_MS);
 })();

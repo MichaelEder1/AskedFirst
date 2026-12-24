@@ -2,10 +2,10 @@
 
 **See exactly what's tracking you — trackers, consent tools, and cookies, live, on any page.**
 
-![Manifest V3](https://img.shields.io/badge/Manifest-V3-6366f1?style=flat-square)
-![Chrome Extension](https://img.shields.io/badge/Chrome-Extension-22d3ee?style=flat-square)
-![License: MIT](https://img.shields.io/badge/License-MIT-a78bfa?style=flat-square)
-![Status](https://img.shields.io/badge/status-alpha-f472b6?style=flat-square)
+![Manifest V3](https://img.shields.io/badge/Manifest-V3-3b3d40?style=flat-square)
+![Chrome Extension](https://img.shields.io/badge/Chrome-114%2B-3b3d40?style=flat-square)
+![License: MIT](https://img.shields.io/badge/License-MIT-3b3d40?style=flat-square)
+![Status](https://img.shields.io/badge/status-alpha-b83a2b?style=flat-square)
 
 TagLens is a Manifest V3 Chrome extension that inspects any webpage and shows you, in a docked side panel that stays open while you browse:
 
@@ -22,15 +22,16 @@ It's built to handle the cases that trip up most tag inspectors: **SSR pages**, 
 
 | | |
 |---|---|
-| 🔎 **Tracking scripts** | Detects 20+ trackers by script signature *and* live network requests, extracting real tag IDs (`G-XXXX`, `AW-XXXX`, ...) even when a tag fires purely inside a GTM container |
+| 🔎 **Tracking scripts** | Detects 20+ trackers by script signature *and* live network requests, extracting real tag IDs (`G-XXXX`, `AW-XXXX`, ...) even when a tag fires purely inside a GTM container. Scripts that a cookie banner is still blocking are not counted |
 | 🛡️ **CMP detection** | Recognizes 17 major consent platforms |
-| ⚙️ **Consent Mode v2** | Live granted/denied per category, with the source of the reading (dataLayer, Cookiebot, OneTrust, ...) |
+| ⚙️ **Consent Mode v2** | Live granted/denied/not set per category, with the source of the reading (Google's own resolved state, dataLayer, or the choices made in Cookiebot, Usercentrics, Didomi, Klaro or OneTrust) |
 | 📜 **IAB TCF v2** | Decodes purpose consents, vendor consent ratio, and GDPR applicability where a CMP implements it |
 | 🍪 **Cookies** | Full cookie jar via `chrome.cookies`, including `httpOnly`/`secure` flags and best-guess service ownership |
-| 📡 **Activity log** | Timestamped feed of new trackers appearing and consent states changing, live |
+| 🧭 **The answer first** | One sentence tells you whether trackers run without consent. Below it, trackers are grouped by the consent category they depend on |
+| ⏱️ **Timeline** | When each tracker started and when consent changed, in seconds since the page opened, so tags that start before consent stand out |
 | 🔢 **Toolbar badge** | Tracker count at a glance, no need to open the panel |
-| 📤 **Export** | One click to download the current findings as a JSON report |
-| 🧹 **Clear site data** | Wipes cookies, cache, and storage for the current site only (two-click confirm) |
+| 📤 **Export** | One click to download the current findings as a JSON report. Cookie values are left out. Page addresses and dataLayer contents are included and can contain personal data, so check a report before you share it |
+| 🧹 **Clear site data** | Clears cache and storage for the current origin and cookies for its whole domain (including subdomains), after a confirmation |
 | ⚡ **Live updates** | Side panel stays open and updates as you browse — SPA route changes, async GTM tags, and post-consent tags all refresh automatically |
 | 🎛️ **Settings** | Toggle individual trackers/CMPs off, or add your own custom domain patterns |
 
@@ -47,7 +48,7 @@ It's built to handle the cases that trip up most tag inspectors: **SSR pages**, 
 
 ### Try it
 
-Open a site that uses GTM/GA4 with a consent banner (Cookiebot, OneTrust, Usercentrics, Didomi, Klaro, or plain Google Consent Mode v2), open the side panel, and accept/reject consent — trackers, consent state, and the activity log all update live, including tags that only start firing after you click Accept.
+Open a site that uses GTM/GA4 with a consent banner (Cookiebot, OneTrust, Usercentrics, Didomi, Klaro, or plain Google Consent Mode v2), open the side panel, and accept/reject consent — trackers, consent state, and the timeline all update live, including tags that only start firing after you click Accept.
 
 ---
 
@@ -56,11 +57,13 @@ Open a site that uses GTM/GA4 with a consent banner (Cookiebot, OneTrust, Userce
 | File | Runs in | Responsibility |
 |---|---|---|
 | `manifest.json` | — | Declares two content scripts per frame, the side panel, options page, and background service worker |
-| `mainworld.js` | Page's own JS world | Reads `window.dataLayer`, `UC_UI`, `Didomi`, `klaro`, `OnetrustActiveGroups`, `google_tag_data.ics`, `__tcfapi` — globals that are otherwise invisible from a content script — and relays them via `CustomEvent` |
-| `content.js` | Isolated world | Scans the DOM for tracker/CMP script signatures, merges in the main-world bridge data, reports per-frame findings to the background worker; hooks `pushState`/`replaceState` and a `MutationObserver` as fast local change signals |
-| `background.js` | Service worker | Source of truth. Aggregates every frame's findings, watches `chrome.webRequest` for network-only tags and extracts real IDs from request URLs, reads the true cookie jar via `chrome.cookies`, detects SPA navigation via `chrome.webNavigation`, maintains the activity log and toolbar badge, and handles `clearSiteData` |
+| `trackers.js` | All contexts except `mainworld.js` | The one list of trackers, consent platforms and consent categories |
+| `mainworld.js` | Page's own JS world | Reads `window.dataLayer`, `Cookiebot`, `UC_UI`, `Didomi`, `klaro`, `OnetrustActiveGroups`, `google_tag_data.ics` (Google's resolved consent state), `__tcfapi` — globals that are otherwise invisible from a content script — and relays them via `CustomEvent` |
+| `content.js` | Isolated world | Scans the DOM for tracker/CMP script signatures, merges in the main-world bridge data, reports per-frame findings to the background worker; a `MutationObserver` and a slow poll pick up later changes |
+| `background.js` | Service worker | Source of truth. Aggregates every frame's findings, watches `chrome.webRequest` for network-only tags and extracts real IDs from request URLs, reads the true cookie jar via `chrome.cookies`, detects SPA navigation via `chrome.webNavigation`, keeps start times and consent history, judges each tracker against them, updates the toolbar badge, and handles `clearSiteData` |
 | `sidepanel.*` | Extension page | The UI — requests the aggregated snapshot from background and re-renders on live push updates or tab switches |
 | `options.*` | Extension page | Settings — toggle detectors, add custom tracker patterns, synced via `chrome.storage.sync` |
+| `theme.css` | Extension pages | Shared colors and base styles, light and dark |
 
 **Why two content scripts per frame?** Content scripts run in an *isolated* JS world — they share the page's DOM but not its JavaScript globals. `window.dataLayer` (and every CMP's own consent API) lives in the page's *main* world and is invisible to a normal content script. `mainworld.js` runs there instead and relays what it reads across the world boundary via DOM `CustomEvent`s.
 
@@ -70,15 +73,13 @@ Open a site that uses GTM/GA4 with a consent banner (Cookiebot, OneTrust, Userce
 
 | Permission | Why |
 |---|---|
-| `activeTab`, `tabs` | Know which page the side panel is currently inspecting |
-| `scripting` | Read `Cookiebot.consent` safely in the page's main world |
 | `cookies` | Read the real cookie jar, including `httpOnly` cookies |
 | `webRequest` | Detect trackers that fire via network request only (no visible script) |
 | `webNavigation` | Detect SPA route changes reliably |
 | `storage` | Persist per-tab state across service-worker restarts, and sync your Settings |
 | `sidePanel` | Show the docked panel UI |
-| `browsingData` | Power the "Clear site data" button, scoped strictly to the current origin |
-| `<all_urls>` (host) | Inspect any page you visit |
+| `browsingData` | Power the "Clear site data" button, scoped to the current site |
+| `<all_urls>` (host) | Inspect any page you visit, and know which page the side panel is showing |
 
 ## 🕵️ Privacy
 
@@ -88,10 +89,14 @@ TagLens only *reads* what's on the page you're currently looking at. Nothing is 
 
 ## 🤝 Contributing
 
-- Add new tracker heuristics under `TRACKERS` in `content.js`; add a matching network-request pattern to `NETWORK_TRACKERS` in `background.js` (names must match so the UI can merge DOM- and network-detected entries).
-- Add new CMPs under `CMP_PLATFORMS` in `content.js`. If the CMP's consent API is only reachable as a page-level JS global, read it in `mainworld.js` and relay it via `TagLens:cmpSnapshot` — reading `window.X` directly from `content.js` won't work.
-- If you add a tracker/CMP to `content.js`, also add it to the checklist in `options.js` (small intentional duplication — see the comment there).
+- Add trackers to `TRACKERS` and consent platforms to `CMP_PLATFORMS` in `trackers.js`. The panel, the background worker and the settings page all read from there. Don't rename existing entries: the names are stored in people's settings.
+- If a consent platform is only visible as a page global, add the global to `CMP_GLOBALS` in `mainworld.js` too. To read its consent state, add a reader to `CMP_READERS` in the same file. Reading `window.X` from `content.js` won't work.
+- The toolbar icons are rendered from `icons/icon.svg`.
 - Keep detection fast and defensive (`try`/`catch` everywhere) — never let the content script throw.
+
+## 🔤 Font
+
+The panel uses [Figtree](https://github.com/erikdkennedy/figtree), bundled in `fonts/` under the SIL Open Font License ([OFL.txt](fonts/OFL.txt)), so nothing is loaded from the internet.
 
 ## 📄 License
 
