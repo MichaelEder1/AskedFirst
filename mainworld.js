@@ -3,7 +3,7 @@
 // Content scripts run in an "isolated world": they share the page's DOM but not
 // its JavaScript globals. window.dataLayer, window.Cookiebot, window.UC_UI and
 // so on are invisible to content.js, so this script runs in the page's own
-// context ("world": "MAIN" in manifest.json), reads them, and relays the result
+// context (world: 'MAIN' in background.js), reads them, and relays the result
 // as CustomEvents on `window`.
 //
 // Everything here runs inside other people's pages: never throw, never change

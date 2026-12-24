@@ -42,7 +42,8 @@ It's built to handle the cases that trip up most tag inspectors: **SSR pages**, 
 1. Open `chrome://extensions`
 2. Enable **Developer mode** (top right)
 3. Click **Load unpacked** and select this folder
-4. Click the TagLens icon in the toolbar to open the side panel
+4. Read the welcome page that opens and click **I agree, start TagLens**. Until then, TagLens reads nothing
+5. Click the TagLens icon in the toolbar to open the side panel
 
 > After editing source files, click **Reload** on the extension card *and* refresh any already-open tabs — existing content script instances aren't replaced automatically.
 
@@ -56,11 +57,12 @@ Open a site that uses GTM/GA4 with a consent banner (Cookiebot, OneTrust, Userce
 
 | File | Runs in | Responsibility |
 |---|---|---|
-| `manifest.json` | — | Declares two content scripts per frame, the side panel, options page, and background service worker |
+| `manifest.json` | — | Declares the permissions, side panel, options page, and background service worker |
+| `welcome.*` | Extension page | Opens after installing. Explains what TagLens reads and asks for agreement |
 | `trackers.js` | All contexts except `mainworld.js` | The one list of trackers, consent platforms and consent categories |
 | `mainworld.js` | Page's own JS world | Reads `window.dataLayer`, `Cookiebot`, `UC_UI`, `Didomi`, `klaro`, `OnetrustActiveGroups`, `google_tag_data.ics` (Google's resolved consent state), `__tcfapi` — globals that are otherwise invisible from a content script — and relays them via `CustomEvent` |
 | `content.js` | Isolated world | Scans the DOM for tracker/CMP script signatures, merges in the main-world bridge data, reports per-frame findings to the background worker; a `MutationObserver` and a slow poll pick up later changes |
-| `background.js` | Service worker | Source of truth. Aggregates every frame's findings, watches `chrome.webRequest` for network-only tags and extracts real IDs from request URLs, reads the true cookie jar via `chrome.cookies`, detects SPA navigation via `chrome.webNavigation`, keeps start times and consent history, judges each tracker against them, updates the toolbar badge, and handles `clearSiteData` |
+| `background.js` | Service worker | Source of truth. Registers the two content scripts once the user has agreed, and drops every event before that. Aggregates every frame's findings, watches `chrome.webRequest` for network-only tags and extracts real IDs from request URLs, reads the true cookie jar via `chrome.cookies`, detects SPA navigation via `chrome.webNavigation`, keeps start times and consent history, judges each tracker against them, updates the toolbar badge, and handles `clearSiteData` |
 | `sidepanel.*` | Extension page | The UI — requests the aggregated snapshot from background and re-renders on live push updates or tab switches |
 | `options.*` | Extension page | Settings — toggle detectors, add custom tracker patterns, synced via `chrome.storage.sync` |
 | `theme.css` | Extension pages | Shared colors and base styles, light and dark |
@@ -76,6 +78,7 @@ Open a site that uses GTM/GA4 with a consent banner (Cookiebot, OneTrust, Userce
 | `cookies` | Read the real cookie jar, including `httpOnly` cookies |
 | `webRequest` | Detect trackers that fire via network request only (no visible script) |
 | `webNavigation` | Detect SPA route changes reliably |
+| `scripting` | Start the content scripts only after the user has agreed |
 | `storage` | Persist per-tab state across service-worker restarts, and sync your Settings |
 | `sidePanel` | Show the docked panel UI |
 | `browsingData` | Power the "Clear site data" button, scoped to the current site |
@@ -83,7 +86,9 @@ Open a site that uses GTM/GA4 with a consent banner (Cookiebot, OneTrust, Userce
 
 ## 🕵️ Privacy
 
-TagLens only *reads* what's on the page you're currently looking at. Nothing is sent anywhere — there's no analytics, no remote server, no telemetry. All the data it shows you stays local to your browser.
+TagLens only *reads* what's on the page you're currently looking at. Nothing is sent anywhere — there's no analytics, no remote server, no telemetry. All the data it shows you stays local to your browser. It starts reading only after you agree on the welcome page, and you can turn it off in the settings. See the [privacy policy](PRIVACY.md).
+
+If a change makes TagLens read or use more than the welcome page says, update `welcome.html` and `PRIVACY.md`, and raise `AGREEMENT_VERSION` in `trackers.js` so everyone is asked again.
 
 ---
 

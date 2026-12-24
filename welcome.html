@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Welcome to TagLens</title>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main>
+    <div id="ask" hidden>
+      <h1>Before TagLens starts</h1>
+      <p class="intro">TagLens shows which trackers, consent tools and cookies are on the websites you visit. To do that, it needs to read data from those websites. It reads nothing until you agree.</p>
+
+      <section>
+        <h2>What it reads on every website you open</h2>
+        <ul class="points">
+          <li>The page's address, its scripts and the addresses of its network requests</li>
+          <li>The consent state that the page reports, and its dataLayer events, which can contain personal data</li>
+          <li>The cookies that apply to the page, including login cookies</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>What happens with it</h2>
+        <ul class="points">
+          <li>It is only used to show you the findings in the side panel and on the toolbar icon.</li>
+          <li>It stays in your browser and is removed when you close the tab or the browser. Nothing is sent to the developer or anyone else.</li>
+          <li>Your settings are saved with Chrome sync, so Google copies them to your other devices if you use sync.</li>
+        </ul>
+      </section>
+
+      <p class="error" id="saveError" role="alert" hidden></p>
+      <div class="choices">
+        <button type="button" class="text-button primary" id="agreeBtn">I agree, start TagLens</button>
+        <button type="button" class="text-button" id="declineBtn">Not now</button>
+      </div>
+      <p class="hint">You can turn TagLens off again in its settings. <a href="https://github.com/MichaelEder1/TagLense/blob/main/PRIVACY.md" target="_blank" rel="noopener">Privacy policy</a></p>
+    </div>
+
+    <div id="agreed" tabindex="-1" hidden>
+      <h1>TagLens is on</h1>
+      <p class="intro">Reload the tabs you want to inspect, then click the TagLens icon in the toolbar to open the side panel. If you don't see the icon, open the extensions menu (the puzzle piece) and pin TagLens.</p>
+    </div>
+
+    <div id="declined" tabindex="-1" hidden>
+      <h1>TagLens stays off</h1>
+      <p class="intro">It reads nothing. If you change your mind, click the TagLens icon in the toolbar.</p>
+    </div>
+  </main>
+
+  <script src="trackers.js"></script>
+  <script src="welcome.js"></script>
+</body>
+</html>

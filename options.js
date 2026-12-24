@@ -87,3 +87,21 @@ byId('customForm').addEventListener('submit', async (event) => {
   renderChecklist(byId('cmpList'), CMP_PLATFORMS);
   renderCustomTrackers();
 })();
+
+// ============================================================
+// AGREEMENT
+// ============================================================
+async function renderAgreement() {
+  const { agreedVersion } = await chrome.storage.local.get('agreedVersion');
+  const hasAgreed = agreedVersion === AGREEMENT_VERSION;
+  byId('agreementText').textContent = hasAgreed
+    ? 'You agreed that TagLens reads the websites you open, to show you its findings. If you turn it off, it stops reading and forgets its findings. Your settings are kept.'
+    : 'TagLens is off and reads nothing. It needs your agreement to start.';
+  byId('turnOffBtn').hidden = !hasAgreed;
+  byId('turnOnBtn').hidden = hasAgreed;
+}
+
+byId('turnOffBtn').addEventListener('click', () => chrome.storage.local.remove('agreedVersion'));
+byId('turnOnBtn').addEventListener('click', () => chrome.tabs.create({ url: 'welcome.html' }));
+chrome.storage.onChanged.addListener((changes, area) => { if (area === 'local') renderAgreement(); });
+renderAgreement();

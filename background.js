@@ -28,9 +28,11 @@ ignoreErrors(chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true })
 // SETTINGS
 // ============================================================
 const settings = { disabledDetectors: [], customTrackers: [] };
+let hasAgreed = false;
 
 async function loadSettings() {
   try {
+    hasAgreed = (await chrome.storage.local.get('agreedVersion')).agreedVersion === AGREEMENT_VERSION;
     const data = await chrome.storage.sync.get(['disabledDetectors', 'customTrackers']);
     settings.disabledDetectors = Array.isArray(data.disabledDetectors) ? data.disabledDetectors : [];
     settings.customTrackers = Array.isArray(data.customTrackers) ? data.customTrackers : [];
@@ -45,6 +47,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== 'sync' || !(changes.disabledDetectors || changes.customTrackers)) return;
   settingsReady = loadSettings();
   await settingsReady;
+  if (!hasAgreed) return;
   const removed = ((changes.customTrackers && changes.customTrackers.oldValue) || []).map((t) => t.name)
     .filter((name) => !TRACKERS.some((t) => t.name === name) && !settings.customTrackers.some((t) => t.name === name));
   const tabs = await chrome.tabs.query({});
@@ -53,6 +56,60 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     removed.forEach((name) => { delete state.networkTrackers[name]; });
     updateTab(tab.id, state);
   }
+});
+
+// ============================================================
+// AGREEMENT
+// Until the user agrees on the welcome page, no script runs in any page and
+// every browser event is dropped.
+// ============================================================
+function ifAgreed(callback) {
+  if (hasAgreed) callback();
+  else settingsReady.then(() => { if (hasAgreed) callback(); });
+}
+
+const CONTENT_SCRIPTS = [
+  { id: 'mainworld', js: ['mainworld.js'], world: 'MAIN' },
+  { id: 'content', js: ['trackers.js', 'content.js'] }
+].map((script) => ({ ...script, matches: ['<all_urls>'], runAt: 'document_start', allFrames: true }));
+
+// Chrome keeps registered scripts across restarts, but drops them when the
+// extension is updated, so compare on every start. One call at a time.
+let scriptsReady = Promise.resolve();
+function updateContentScripts() {
+  scriptsReady = scriptsReady.then(async () => {
+    await settingsReady;
+    const registered = (await chrome.scripting.getRegisteredContentScripts()).map((script) => script.id);
+    const missing = CONTENT_SCRIPTS.filter((script) => !registered.includes(script.id));
+    if (hasAgreed && missing.length) await chrome.scripting.registerContentScripts(missing);
+    if (!hasAgreed && registered.length) await chrome.scripting.unregisterContentScripts();
+  }).catch((error) => console.error('TagLens could not update its page scripts:', error));
+  return scriptsReady;
+}
+updateContentScripts();
+
+async function forgetEverything() {
+  saveTimers.forEach((timer) => clearTimeout(timer));
+  saveTimers.clear();
+  tabStates.clear();
+  leftDocuments.clear();
+  await chrome.storage.session.clear();
+  (await chrome.tabs.query({})).forEach((tab) => ignoreErrors(chrome.action.setBadgeText({ tabId: tab.id, text: '' })));
+}
+
+chrome.storage.onChanged.addListener(async (changes, area) => {
+  if (area !== 'local' || !changes.agreedVersion) return;
+  settingsReady = loadSettings();
+  await updateContentScripts();
+  if (!hasAgreed) await forgetEverything();
+  notifyPanel(null);
+});
+
+// People who update from a version without the welcome page are asked too.
+chrome.runtime.onInstalled.addListener(async ({ reason }) => {
+  if (reason !== 'install' && reason !== 'update') return;
+  await settingsReady;
+  if (!hasAgreed) chrome.tabs.create({ url: 'welcome.html' });
 });
 
 // ============================================================
@@ -142,7 +199,7 @@ chrome.webRequest.onBeforeRequest.addListener((details) => {
   // Outbrain) and pages that Chrome only prepares in the background.
   if (details.tabId < 0 || details.type === 'main_frame') return;
   if (details.documentLifecycle && details.documentLifecycle !== 'active') return;
-  recordRequest(details.tabId, details.url, details.timeStamp);
+  ifAgreed(() => recordRequest(details.tabId, details.url, details.timeStamp));
 }, { urls: ['http://*/*', 'https://*/*'] });
 
 async function recordRequest(tabId, url, ts) {
@@ -178,18 +235,18 @@ async function recordRequest(tabId, url, ts) {
 // ============================================================
 // NAVIGATION
 // ============================================================
-chrome.webNavigation.onCommitted.addListener((details) => {
+chrome.webNavigation.onCommitted.addListener((details) => ifAgreed(() => {
   if (details.frameId !== 0) return;
   if (details.documentLifecycle && details.documentLifecycle !== 'active') return;
   const state = tabStates.get(details.tabId);
   // The page's first report can arrive before this event. Don't discard it.
   if (state && details.documentId && state.documentId === details.documentId) return;
   updateTab(details.tabId, switchDocument(details.tabId, details.url, details.documentId));
-});
+}));
 
 // Route change inside a single-page app. The loaded scripts are still active,
 // so keep the state and ask the page to look again.
-chrome.webNavigation.onHistoryStateUpdated.addListener(async (details) => {
+chrome.webNavigation.onHistoryStateUpdated.addListener((details) => ifAgreed(async () => {
   if (details.frameId !== 0) return;
   ignoreErrors(chrome.tabs.sendMessage(details.tabId, { action: 'forceRecheck' }));
   const state = await getTabState(details.tabId);
@@ -201,7 +258,7 @@ chrome.webNavigation.onHistoryStateUpdated.addListener(async (details) => {
   state.url = details.url;
   saveTabState(details.tabId);
   notifyPanel(details.tabId);
-});
+}));
 
 // ============================================================
 // COOKIES
@@ -296,7 +353,7 @@ async function getCookies(tabUrl, state) {
     (a.service || '').localeCompare(b.service || '') || a.name.localeCompare(b.name));
 }
 
-chrome.cookies.onChanged.addListener(() => notifyPanel(null));
+chrome.cookies.onChanged.addListener(() => ifAgreed(() => notifyPanel(null)));
 
 // ============================================================
 // COMBINED VIEW OF A TAB
@@ -419,6 +476,7 @@ function updateTab(tabId, state) {
 
 async function getTabData(tabId) {
   await settingsReady;
+  if (!hasAgreed) return null;
   const state = await getTabState(tabId);
   const tab = await chrome.tabs.get(tabId);
   return {
@@ -438,6 +496,7 @@ async function getTabData(tabId) {
 // ============================================================
 async function handleFrameDetection(message, sender) {
   await settingsReady;
+  if (!hasAgreed) return;
   const tabId = sender.tab.id;
   let state = await getTabState(tabId);
   if (sender.frameId === 0 && sender.documentId) {
@@ -455,6 +514,7 @@ async function handleFrameDetection(message, sender) {
 
 async function handleDataLayerEvent(message, sender) {
   await settingsReady; // same waiting order as handleFrameDetection
+  if (!hasAgreed) return;
   const event = message.payload;
   if (JSON.stringify(event).length > MAX_DATALAYER_CHARS) event.params = { note: 'Too large to show' };
   const state = await getTabState(sender.tab.id);

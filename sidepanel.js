@@ -21,6 +21,17 @@ function escapeHtml(value) {
 // LOADING
 // ============================================================
 async function loadData() {
+  const { agreedVersion } = await chrome.storage.local.get('agreedVersion');
+  const hasAgreed = agreedVersion === AGREEMENT_VERSION;
+  document.querySelectorAll('.tool').forEach((button) => { button.hidden = !hasAgreed; });
+  if (!hasAgreed) {
+    currentTab = null;
+    if (!byId('filterInput').hidden) toggleFilter(false);
+    byId('site').textContent = '';
+    showMessage('TagLens is off. It needs your agreement before it reads anything on the websites you visit.', 'agreeBtn');
+    return;
+  }
+
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab) return;
   if (!currentTab || currentTab.id !== tab.id) lastData = null;
@@ -35,11 +46,11 @@ async function loadData() {
   const data = await chrome.runtime.sendMessage({ action: 'getTabData', tabId: tab.id }).catch(() => null);
   if (!currentTab || currentTab.id !== tab.id) return; // the user moved on while we waited
   if (!data) {
-    showMessage('TagLens could not read this page.', true);
+    showMessage('TagLens could not read this page.', 'reloadBtn');
   } else if (data.needsReload && data.isLoading) {
     showMessage('Loading…');
   } else if (data.needsReload) {
-    showMessage('This page was open before TagLens started, so it could not be inspected. If this message stays after a reload, Chrome does not allow extensions on this page.', true);
+    showMessage('This page was open before TagLens started, so it could not be inspected. If this message stays after a reload, Chrome does not allow extensions on this page.', 'reloadBtn');
   } else {
     lastData = data;
     render();
@@ -56,10 +67,10 @@ function showSite(rawUrl) {
   byId('site').title = site === 'No website' ? '' : rawUrl;
 }
 
-function showMessage(text, offerReload) {
+function showMessage(text, buttonId) {
   lastData = null;
   byId('messageText').textContent = text;
-  byId('reloadBtn').hidden = !offerReload;
+  ['reloadBtn', 'agreeBtn'].forEach((id) => { byId(id).hidden = id !== buttonId; });
   byId('message').hidden = false;
   byId('report').hidden = true;
 }
@@ -448,6 +459,7 @@ byId('refreshBtn').addEventListener('click', loadData);
 byId('exportBtn').addEventListener('click', exportReport);
 byId('clearDataBtn').addEventListener('click', clearSiteData);
 byId('reloadBtn').addEventListener('click', () => { if (currentTab) chrome.tabs.reload(currentTab.id); });
+byId('agreeBtn').addEventListener('click', () => chrome.tabs.create({ url: 'welcome.html' }));
 byId('filterBtn').addEventListener('click', () => toggleFilter(byId('filterInput').hidden));
 byId('filterInput').addEventListener('keydown', (event) => { if (event.key === 'Escape') toggleFilter(false); });
 byId('filterInput').addEventListener('input', (event) => {
@@ -459,6 +471,7 @@ chrome.runtime.onMessage.addListener((message) => {
   if (!message || message.action !== 'dataChanged') return;
   if (!currentTab || message.tabIds.includes(null) || message.tabIds.includes(currentTab.id)) loadData();
 });
+chrome.storage.onChanged.addListener((changes, area) => { if (area === 'local' && changes.agreedVersion) loadData(); });
 chrome.tabs.onActivated.addListener(loadData);
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   if (tab.active && (change.status === 'complete' || change.url)) loadData();

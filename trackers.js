@@ -2,11 +2,16 @@
 //
 // The single list of trackers, consent platforms and consent categories. It is
 // a classic script so all three contexts can load it without a build step:
-// content.js (via manifest.json), background.js (via importScripts) and
-// options.html (via <script>).
+// content.js (registered by background.js), background.js (via importScripts)
+// and the extension's pages (via <script>).
 //
 // The `name` values are stored in people's settings (disabledDetectors), so
 // renaming one silently re-enables it for everyone who had switched it off.
+
+// TagLens inspects nothing until the user agrees on the welcome page. The version
+// they agreed to is stored as `agreedVersion`. Raise this number if TagLens starts
+// to read or use more than welcome.html says, so that everyone is asked again.
+const AGREEMENT_VERSION = 1;
 
 const CONSENT_CATEGORIES = [
   { key: 'ad_storage', label: 'Ad storage', description: 'Lets tags store data for advertising' },

@@ -5,7 +5,8 @@
 // reports the result to background.js. Cookies and network requests are handled
 // there, because content scripts can't access either.
 //
-// Uses the definitions from trackers.js, which manifest.json loads first.
+// background.js registers this script once the user has agreed, together with
+// trackers.js, whose definitions it uses.
 (function () {
   'use strict';
 
@@ -298,8 +299,10 @@
 
   // After the extension is updated or reloaded, this script keeps running in
   // open tabs but can't reach the new version. Stop instead of polling forever.
+  let isStopped = false;
   function isExtensionAlive() {
-    if (chrome.runtime && chrome.runtime.id) return true;
+    if (!isStopped && chrome.runtime && chrome.runtime.id) return true;
+    isStopped = true;
     clearInterval(pollTimer);
     observer.disconnect();
     return false;
@@ -338,6 +341,8 @@
   loadCustomTrackers();
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'sync' && changes.customTrackers) loadCustomTrackers();
+    // The user turned TagLens off.
+    if (area === 'local' && changes.agreedVersion && changes.agreedVersion.newValue !== AGREEMENT_VERSION) isStopped = true;
   });
 
   // Background clears a tab's state whenever a document becomes the active one.

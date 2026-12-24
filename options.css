@@ -1,4 +1,4 @@
-/* TagLens - Settings page */
+/* TagLens - Settings and welcome page */
 
 body { font-size: 13px; line-height: 20px; }
 
@@ -72,6 +72,18 @@ section { margin-top: 34px; }
 }
 
 .checklist input { width: 13px; height: 13px; accent-color: var(--granted); }
+
+#agreementText { margin: 8px 0 12px; }
+
+/* ===== Welcome page */
+.points { margin-top: 8px; padding-left: 16px; list-style: disc; }
+.points li { max-width: 66ch; padding: 3px 0; }
+.points li::marker { color: var(--soft); }
+.choices { display: flex; flex-wrap: wrap; gap: 10px; margin: 34px 0 14px; }
+.choices .text-button { padding: 7px 16px; }
+.primary { color: var(--granted); border-color: var(--granted); }
+.hint a { color: var(--granted); }
+#agreed:focus, #declined:focus { outline: none; }
 
 @media (max-width: 520px) {
   .custom-form { grid-template-columns: 1fr; }
