@@ -28,7 +28,7 @@ async function loadData() {
     currentTab = null;
     if (!byId('filterInput').hidden) toggleFilter(false);
     byId('site').textContent = '';
-    showMessage('AskedFirst is off. It needs your agreement before it reads anything on the websites you visit.', 'agreeBtn');
+    showMessage(t('AskedFirst is off. It needs your agreement before it reads anything on the websites you visit.'), 'agreeBtn');
     return;
   }
 
@@ -39,18 +39,18 @@ async function loadData() {
   showSite(tab.url);
 
   if (!/^https?:/i.test(tab.url || '')) {
-    showMessage('AskedFirst can only inspect websites. Open a page that starts with http or https.');
+    showMessage(t('AskedFirst can only inspect websites. Open a page that starts with http or https.'));
     return;
   }
 
   const data = await chrome.runtime.sendMessage({ action: 'getTabData', tabId: tab.id }).catch(() => null);
   if (!currentTab || currentTab.id !== tab.id) return; // the user moved on while we waited
   if (!data) {
-    showMessage('AskedFirst could not read this page.', 'reloadBtn');
+    showMessage(t('AskedFirst could not read this page.'), 'reloadBtn');
   } else if (data.needsReload && data.isLoading) {
-    showMessage('Loading…');
+    showMessage(t('Loading…'));
   } else if (data.needsReload) {
-    showMessage('This page was open before AskedFirst started, so it could not be inspected. If this message stays after a reload, Chrome does not allow extensions on this page.', 'reloadBtn');
+    showMessage(t('This page was open before AskedFirst started, so it could not be inspected. If this message stays after a reload, Chrome does not allow extensions on this page.'), 'reloadBtn');
   } else {
     lastData = data;
     render();
@@ -58,13 +58,13 @@ async function loadData() {
 }
 
 function showSite(rawUrl) {
-  let site = 'No website';
+  let site = '';
   try {
     const url = new URL(rawUrl);
     if (/^https?:$/.test(url.protocol)) site = url.host.replace(/^www\./, '') + (url.pathname === '/' ? '' : url.pathname);
   } catch (e) { /* a browser page whose address we can't see */ }
-  byId('site').textContent = site;
-  byId('site').title = site === 'No website' ? '' : rawUrl;
+  byId('site').textContent = site || t('No website');
+  byId('site').title = site ? rawUrl : '';
 }
 
 function showMessage(text, buttonId) {
@@ -87,52 +87,45 @@ function showToast(text) {
 // ============================================================
 // WORDING
 // ============================================================
-const NUMBER_WORDS = ['No', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten'];
-const capitalize = (text) => text[0].toUpperCase() + text.slice(1);
-const numberWord = (n) => NUMBER_WORDS[n] || String(n);
-
 function joinWords(words) {
-  return words.length < 2 ? words.join('') : words.slice(0, -1).join(', ') + ' and ' + words[words.length - 1];
+  return words.length < 2 ? words.join('') : words.slice(0, -1).join(', ') + WORDING.and + words[words.length - 1];
 }
 
 // The one sentence at the top: the most serious thing that is true.
 function describeFinding({ detectedTrackers: trackers, consentSource, consentConflicts }) {
   const total = trackers.length;
-  const count = (status) => trackers.filter((t) => t.status === status).length;
-  const share = (n) => (n === total ? (n === 1 ? 'The only tracker' : `All ${numberWord(n).toLowerCase()} trackers`)
-    : `${numberWord(n)} of ${numberWord(total).toLowerCase()} trackers`);
-  const verb = (n, one, many) => (n === 1 ? one : many);
-
-  if (!total) return 'No trackers found on this page.';
-  if (count('denied')) {
-    const n = count('denied');
-    return `${share(n)} ${verb(n, 'runs without the consent it needs', 'run without the consent they need')}.`;
-  }
-  if (count('early')) return `${share(count('early'))} started before consent was granted.`;
-  if (count('cookieless')) {
-    const signal = consentConflicts.length ? 'Google Consent Mode says denied' : 'consent is denied';
-    return `Google tags run while ${signal}, possibly without cookies.`;
-  }
-  if (count('unknown')) {
-    if (!consentSource) return `${share(total)} ${verb(total, 'runs', 'run')}, and the page sends no consent signal.`;
-    return `${share(count('unknown'))} ${verb(count('unknown'), 'has', 'have')} no consent signal.`;
-  }
-  return count('allowed') ? 'No tracker runs without consent.' : `${numberWord(total)} ${verb(total, 'tracker runs', 'trackers run')} on this page.`;
+  const count = (status) => trackers.filter((tracker) => tracker.status === status).length;
+  const say = WORDING.finding;
+  if (!total) return say.empty();
+  if (count('denied')) return say.denied(count('denied'), total);
+  if (count('early')) return say.early(count('early'), total);
+  if (count('cookieless')) return consentConflicts.length ? say.cookielessConflict() : say.cookieless();
+  if (count('unknown')) return consentSource ? say.unknown(count('unknown'), total) : say.noSignal(total, total);
+  return count('allowed') ? say.allowed() : say.neutral(total);
 }
 
 function formatSeconds(seconds) {
-  if (seconds < 60) return seconds.toFixed(1) + ' s';
+  if (seconds < 60) return WORDING.decimal(seconds) + ' s';
   if (seconds < 3600) return Math.floor(seconds / 60) + ' min';
   return Math.floor(seconds / 3600) + ' h';
 }
 
 function formatAgo(ts) {
   const seconds = Math.max(0, (Date.now() - ts) / 1000);
-  if (seconds < 10) return 'just now';
-  if (seconds < 60) return Math.floor(seconds) + ' s ago';
-  if (seconds < 3600) return Math.floor(seconds / 60) + ' min ago';
-  if (seconds < 86400) return Math.floor(seconds / 3600) + ' h ago';
+  if (seconds < 10) return t('just now');
+  if (seconds < 60) return t('{n} s ago', { n: Math.floor(seconds) });
+  if (seconds < 3600) return t('{n} min ago', { n: Math.floor(seconds / 60) });
+  if (seconds < 86400) return t('{n} h ago', { n: Math.floor(seconds / 3600) });
   return new Date(ts).toLocaleDateString();
+}
+
+function formatExpiry(expires) {
+  if (!expires) return t('Expires when the browser closes');
+  const days = (new Date(expires) - Date.now()) / 86400000;
+  if (days <= 0) return t('Expires now');
+  if (days < 1) return t('Expires in {n} h', { n: Math.ceil(days * 24) });
+  if (days < 90) return t('Expires in {n} days', { n: Math.ceil(days) });
+  return t('Expires in {n} months', { n: Math.round(days / 30.4) });
 }
 
 function formatParam(value) {
@@ -149,7 +142,7 @@ const matches = (...texts) => !query || texts.some((t) => String(t || '').toLowe
 const detail = (text, className) => `<p class="detail ${className || ''}">${escapeHtml(text)}</p>`;
 const listOf = (items) => (items.length ? `<ul>${items.join('')}</ul>` : '');
 const stateRow = (label, state, title) => `
-  <li class="row state" title="${escapeHtml(title || '')}"><span>${escapeHtml(label)}</span><span class="${state === 'not set' ? 'soft' : escapeHtml(state)}">${escapeHtml(capitalize(state))}</span></li>`;
+  <li class="row state" title="${escapeHtml(title || '')}"><span>${escapeHtml(label)}</span><span class="${state === 'not set' ? 'soft' : escapeHtml(state)}">${escapeHtml(capitalize(t(state)))}</span></li>`;
 
 const TCF_PURPOSES = {
   1: 'Store or access information on the device', 2: 'Select basic ads', 3: 'Create ad profiles',
@@ -159,12 +152,13 @@ const TCF_PURPOSES = {
 };
 
 function trackerRow(tracker) {
-  const start = tracker.startedAfter === null ? '' : ` at ${formatSeconds(tracker.startedAfter)}`;
+  const start = tracker.startedAfter === null ? t('Started before consent was granted')
+    : t('Started at {time}, before consent was granted', { time: formatSeconds(tracker.startedAfter) });
   const remark = {
-    early: `<span class="detail denied">Started${start}, before consent was granted</span>`,
-    cookieless: '<span class="detail">May be sending pings without cookies, as Google allows</span>'
+    early: `<span class="detail denied">${start}</span>`,
+    cookieless: `<span class="detail">${t('May be sending pings without cookies, as Google allows')}</span>`
   }[tracker.status] || '';
-  const title = tracker.sources.includes('script') ? '' : 'Seen as a network request, not as a script on the page';
+  const title = tracker.sources.includes('script') ? '' : t('Seen as a network request, not as a script on the page');
   return `
     <li class="row" title="${title}">
       <span>${escapeHtml(tracker.name)}</span>
@@ -183,38 +177,42 @@ function renderGroups(data) {
     // The two extra advertising signals only need a mention if they differ.
     const extras = ['granted', 'denied', 'not set'].map((other) => {
       if (key !== 'ad_storage' || !data.consentSource || other === state) return '';
-      const labels = data.consentStates.filter((c) => /^ad_(user|pers)/.test(c.key) && stateOf(c.key) === other).map((c) => c.label.toLowerCase());
-      return labels.length ? `${capitalize(joinWords(labels))} ${labels.length > 1 ? 'are' : 'is'} ${other}.` : '';
+      const labels = data.consentStates.filter((c) => /^ad_(user|pers)/.test(c.key) && stateOf(c.key) === other).map((c) => WORDING.labelInSentence(t(c.label)));
+      return labels.length ? WORDING.signals(joinWords(labels), t(other), labels.length) : '';
     }).filter(Boolean);
     const conflict = data.consentConflicts.find((c) => c.key === key);
-    if (conflict) extras.unshift(`${conflict.platform} says ${conflict.platformState}, Google Consent Mode says ${conflict.googleState}.`);
+    if (conflict) {
+      extras.unshift(t('{platform} says {platformState}, Google Consent Mode says {googleState}.', {
+        platform: t(conflict.platform), platformState: t(conflict.platformState), googleState: t(conflict.googleState)
+      }));
+    }
     return `
       <section class="group">
-        <div class="group-head ${state === 'granted' || state === 'denied' ? state : 'soft'}"><h2>${title}</h2><span>${key ? capitalize(state) : ''}</span></div>
-        ${listOf(shown.map(trackerRow)) || detail('No trackers of this kind found.')}
+        <div class="group-head ${state === 'granted' || state === 'denied' ? state : 'soft'}"><h2>${title}</h2><span>${key ? capitalize(t(state)) : ''}</span></div>
+        ${listOf(shown.map(trackerRow)) || detail(t('No trackers of this kind found.'))}
         ${extras.length && !query ? detail(extras.join(' ')) : ''}
       </section>`;
   };
-  return group('Advertising', 'ad_storage') + group('Analytics', 'analytics_storage') + group('Not tied to consent', null);
+  return group(t('Advertising'), 'ad_storage') + group(t('Analytics'), 'analytics_storage') + group(t('Not tied to consent'), null);
 }
 
 // Consent moments are described by the two categories that trackers depend on.
-const MAIN_CATEGORIES = [['ad_storage', 'advertising'], ['analytics_storage', 'analytics']];
+const MAIN_CATEGORIES = [['ad_storage', t('advertising')], ['analytics_storage', t('analytics')]];
 
 function describeConsentMoment(states, previous) {
   const inState = (state, categories) => categories.filter(([key]) => states[key] === state).map(([, label]) => label);
-  const phrase = (categories, separator) => ['granted', 'denied'].map((state) => {
+  const phrase = (categories, wording) => ['granted', 'denied'].map((state) => {
     const labels = inState(state, categories);
-    return labels.length ? `${joinWords(labels)}${separator}${state}` : '';
+    return labels.length ? `${joinWords(labels)} ${t(wording, { state: t(state) })}` : '';
   }).filter(Boolean);
 
-  if (!previous) return { title: 'First consent signal', text: capitalize(phrase(MAIN_CATEGORIES, ' ').join(', ') || 'Other categories only') };
+  if (!previous) return { title: t('First consent signal'), text: capitalize(phrase(MAIN_CATEGORIES, '{state}').join(', ') || t('Other categories only')) };
   const changed = MAIN_CATEGORIES.filter(([key]) => states[key] !== previous[key]);
   const unchanged = MAIN_CATEGORIES.filter(([key]) => states[key] === previous[key]);
-  const title = phrase(changed, ' ').join(', ');
-  if (title) return { title: capitalize(title), text: unchanged.length ? capitalize(phrase(unchanged, ' still ').join(', ') || 'No signal for ' + unchanged[0][1]) : '' };
+  const title = phrase(changed, '{state}').join(', ');
+  if (title) return { title: capitalize(title), text: unchanged.length ? capitalize(phrase(unchanged, 'still {state}').join(', ') || t('No signal for {category}', { category: unchanged[0][1] })) : '' };
   const others = CONSENT_CATEGORIES.filter((c) => states[c.key] !== previous[c.key]);
-  return { title: 'Consent changed', text: joinWords(others.map((c) => `${c.label} ${states[c.key] || 'not set'}`)) };
+  return { title: t('Consent changed'), text: joinWords(others.map((c) => `${t(c.label)} ${t(states[c.key] || 'not set')}`)) };
 }
 
 function lineState(states) {
@@ -237,13 +235,13 @@ function renderTimeline(data) {
       states = entry.states;
       kind = 'is-consent';
     } else if (entry.kind === 'route') {
-      title = 'New page in the app';
+      title = t('New page in the app');
       text = entry.path;
     } else {
       const isProblem = entry.status === 'denied' || entry.status === 'early';
-      const remark = { denied: 'without consent', early: 'before consent', cookieless: 'possibly without cookies' }[entry.status];
+      const remark = { denied: t('without consent'), early: t('before consent'), cookieless: t('possibly without cookies') }[entry.status];
       title = escapeHtml(entry.name);
-      text = entry.ids.length ? [entry.ids.join(', '), remark].filter(Boolean).join(', ') : capitalize(remark || 'no ID seen');
+      text = entry.ids.length ? [entry.ids.join(', '), remark].filter(Boolean).join(', ') : capitalize(remark || t('no ID seen'));
       kind = isProblem ? 'is-problem' : '';
       textClass = isProblem ? 'denied' : '';
     }
@@ -261,38 +259,39 @@ const SECTIONS = [
   { id: 'groups', render: renderGroups },
   {
     id: 'timeline',
-    title: 'Timeline',
+    title: t('Timeline'),
     startOpen: true,
-    summarize: () => 'since the page opened',
+    summarize: () => t('since the page opened'),
     render: renderTimeline
   },
   {
     id: 'consent',
-    title: 'Consent details',
-    summarize: (data) => joinWords(data.detectedCMPs.map((c) => c.name)) || 'no consent platform found',
+    title: t('Consent details'),
+    summarize: (data) => joinWords(data.detectedCMPs.map((c) => c.name)) || t('no consent platform found'),
     render: (data) => {
       const platforms = data.detectedCMPs.filter((c) => c.id && matches(c.name, c.id));
-      const states = data.consentStates.filter((c) => matches(c.label, c.state));
-      const source = !data.consentSource ? 'The page has not sent any consent signal.'
-        : /^Google/.test(data.consentSource) ? `Read from ${data.consentSource}.`
-          : `Based on the current state of ${data.consentSource}. The page has not sent a Consent Mode signal.`;
+      const states = data.consentStates.filter((c) => matches(t(c.label), t(c.state)));
+      const source = !data.consentSource ? t('The page has not sent any consent signal.')
+        : /^Google/.test(data.consentSource) ? t('Read from {source}.', { source: data.consentSource })
+          : t('Based on the current state of {source}. The page has not sent a Consent Mode signal.', { source: t(data.consentSource) });
       const hasGaps = data.consentSource && states.some((c) => c.state === 'not set');
       return (query ? '' : detail(source)) +
-        listOf(states.map((c) => stateRow(c.label, c.state, c.description))) +
-        (hasGaps && !query ? detail('Not set means the page sent no value for that category.') : '') +
+        listOf(states.map((c) => stateRow(t(c.label), c.state, t(c.description)))) +
+        (hasGaps && !query ? detail(t('Not set means the page sent no value for that category.')) : '') +
         listOf(platforms.map((c) => `<li class="row"><span>${escapeHtml(c.name)} ID</span><span class="soft">${escapeHtml(c.id)}</span></li>`));
     }
   },
   {
     id: 'tcf',
-    title: 'Vendor consent (TCF)',
-    summarize: ({ tcf }) => (tcf ? `${tcf.vendorGranted} of ${tcf.vendorTotal} vendors` : ''),
+    title: t('Vendor consent (TCF)'),
+    summarize: ({ tcf }) => (tcf ? t('{granted} of {total} vendors', { granted: tcf.vendorGranted, total: tcf.vendorTotal }) : ''),
     render: ({ tcf }) => {
       if (!tcf) return '';
       const purposes = Object.keys(tcf.purposeConsents)
-        .map((id) => [TCF_PURPOSES[id] || 'Purpose ' + id, tcf.purposeConsents[id] ? 'granted' : 'denied'])
-        .filter(([label, state]) => matches(label, state));
-      const summary = `GDPR ${tcf.gdprApplies ? 'applies' : 'does not apply'}.${tcf.cmpId ? ` Consent platform ID ${tcf.cmpId}.` : ''}`;
+        .map((id) => [TCF_PURPOSES[id] ? t(TCF_PURPOSES[id]) : t('Purpose {id}', { id }), tcf.purposeConsents[id] ? 'granted' : 'denied'])
+        .filter(([label, state]) => matches(label, t(state)));
+      const summary = (tcf.gdprApplies ? t('GDPR applies.') : t('GDPR does not apply.')) +
+        (tcf.cmpId ? ' ' + t('Consent platform ID {id}.', { id: tcf.cmpId }) : '');
       return (query ? '' : detail(summary)) + listOf(purposes.map(([label, state]) => stateRow(label, state)));
     }
   },
@@ -301,41 +300,41 @@ const SECTIONS = [
     title: 'Cookies',
     summarize: ({ cookies }) => {
       const first = cookies.filter((c) => c.firstParty).length;
-      const parts = [first && `${first} first party`, cookies.length - first && `${cookies.length - first} third party`];
-      return parts.filter(Boolean).join(', ') || 'none';
+      const parts = [first && t('{count} first party', { count: first }), cookies.length - first && t('{count} third party', { count: cookies.length - first })];
+      return parts.filter(Boolean).join(', ') || t('none');
     },
     render: (data) => {
       const group = (title, isFirstParty) => {
-        const items = data.cookies.filter((c) => c.firstParty === isFirstParty && matches(c.name, c.service, c.domain));
+        const items = data.cookies.filter((c) => c.firstParty === isFirstParty && matches(c.name, c.service && t(c.service), c.domain));
         return items.length ? `<h3>${title}</h3>` + listOf(items.map((c) => `
           <li class="row">
             <span title="${escapeHtml(c.value)}">${escapeHtml(c.name)}</span>
-            <span class="soft">${escapeHtml(c.service || 'Unknown')}</span>
+            <span class="soft">${escapeHtml(t(c.service || 'Unknown'))}</span>
             <span class="detail facts">
               <span>${escapeHtml(c.domain)}</span>
-              <span>Expires ${escapeHtml(c.expiry)}</span>
-              <span>SameSite ${escapeHtml(c.sameSite)}</span>
-              ${c.httpOnly ? '<span title="Page scripts cannot read this cookie">HttpOnly</span>' : ''}
+              <span>${escapeHtml(formatExpiry(c.expires))}</span>
+              <span>SameSite ${escapeHtml(t(c.sameSite))}</span>
+              ${c.httpOnly ? `<span title="${t('Page scripts cannot read this cookie')}">HttpOnly</span>` : ''}
               ${c.secure ? '<span>Secure</span>' : ''}
             </span>
           </li>`)) : '';
       };
-      return group('First party', true) + group('Third party', false) || (query ? '' : detail('This page has no cookies.'));
+      return group(t('First party'), true) + group(t('Third party'), false) || (query ? '' : detail(t('This page has no cookies.')));
     }
   },
   {
     id: 'dataLayer',
-    title: 'dataLayer events',
-    summarize: (data) => data.dataLayerEvents.length || 'none',
+    title: t('dataLayer events'),
+    summarize: (data) => data.dataLayerEvents.length || t('none'),
     render: (data) => listOf(data.dataLayerEvents.filter((e) => matches(e.name, JSON.stringify(e.params))).map((e) => {
       const params = Object.entries(e.params || {}).map(([key, value]) =>
         `<div><dt>${escapeHtml(key)}:</dt> <dd>${escapeHtml(formatParam(value))}</dd></div>`).join('');
       return `
         <li class="push">
-          <div class="row"><span>${escapeHtml(e.name)}</span><time class="soft" data-ts="${Number(e.ts)}"></time></div>
-          ${params ? `<dl>${params}</dl>` : ''}
+          <div class="row"><span>${escapeHtml(e.name === '(variables)' ? t(e.name) : e.name)}</span><time class="soft" data-ts="${Number(e.ts)}"></time></div>
+          ${params ? `<dl>${params}</dl>` : ''}${e.isTooLarge ? detail(t('Too large to show')) : ''}
         </li>`;
-    })) || (query ? '' : detail('The page has not pushed anything to dataLayer.'))
+    })) || (query ? '' : detail(t('The page has not pushed anything to dataLayer.')))
   }
 ];
 
@@ -389,7 +388,7 @@ function render() {
   byId('report').hidden = isEmpty;
   byId('message').hidden = !isEmpty;
   byId('reloadBtn').hidden = true;
-  if (isEmpty) byId('messageText').textContent = `Nothing matches “${byId('filterInput').value.trim()}”.`;
+  if (isEmpty) byId('messageText').textContent = t('Nothing matches “{query}”.', { query: byId('filterInput').value.trim() });
 }
 
 function toggleFilter(isShown) {
@@ -410,7 +409,7 @@ function toggleFilter(isShown) {
 // ACTIONS
 // ============================================================
 function exportReport() {
-  if (!lastData) { showToast('There is nothing to export yet.'); return; }
+  if (!lastData) { showToast(t('There is nothing to export yet.')); return; }
   const report = {
     url: lastData.url,
     exportedAt: new Date().toISOString(),
@@ -431,15 +430,15 @@ function exportReport() {
   link.download = `askedfirst-${new URL(lastData.url).hostname}-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
-  showToast('Report exported, without cookie values.');
+  showToast(t('Report exported, without cookie values.'));
 }
 
 async function clearSiteData() {
-  if (!currentTab || !/^https?:/i.test(currentTab.url || '')) { showToast('There is no website to clear.'); return; }
+  if (!currentTab || !/^https?:/i.test(currentTab.url || '')) { showToast(t('There is no website to clear.')); return; }
   const { id, url } = currentTab;
   const isConfirmed = window.confirm(
-    `Clear cookies, cache and storage for ${new URL(url).hostname}?\n\n` +
-    'Cookies are cleared for the whole domain, including its subdomains, so you may be signed out. The page will reload.'
+    t('Clear cookies, cache and storage for {site}?', { site: new URL(url).hostname }) + '\n\n' +
+    t('Cookies are cleared for the whole domain, including its subdomains, so you may be signed out. The page will reload.')
   );
   if (!isConfirmed) return;
   // The worker can be stopped before it answers, so don't wait forever.
@@ -447,7 +446,7 @@ async function clearSiteData() {
     chrome.runtime.sendMessage({ action: 'clearSiteData', tabId: id }).catch(() => null),
     new Promise((resolve) => setTimeout(resolve, CLEAR_TIMEOUT_MS, null))
   ]);
-  showToast(response && response.ok ? 'Site data cleared.' : 'Could not clear the site data. Try again.');
+  showToast(response && response.ok ? t('Site data cleared.') : t('Could not clear the site data. Try again.'));
 }
 
 // ============================================================

@@ -14,7 +14,7 @@ byId('agreeBtn').addEventListener('click', async () => {
     await chrome.storage.local.set({ agreedVersion: AGREEMENT_VERSION });
     show('agreed', true);
   } catch (error) {
-    byId('saveError').textContent = `Your choice was not saved: ${error.message}`;
+    byId('saveError').textContent = t('Your choice was not saved: {reason}', { reason: error.message });
     byId('saveError').hidden = false;
   }
 });

@@ -1,0 +1,14 @@
+{
+  "name": {
+    "message": "AskedFirst: Cookie Consent & Tracker Checker",
+    "description": "Name in the Chrome Web Store, at most 75 characters"
+  },
+  "summary": {
+    "message": "Check if trackers run before cookie consent. Shows tags, Google Consent Mode, GTM, dataLayer and cookies on any website.",
+    "description": "Short store description, at most 132 characters"
+  },
+  "openPanel": {
+    "message": "Open AskedFirst",
+    "description": "Tooltip of the toolbar icon"
+  }
+}

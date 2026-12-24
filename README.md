@@ -58,6 +58,8 @@ Open a site that uses GTM/GA4 with a consent banner (Cookiebot, OneTrust, Userce
 | File | Runs in | Responsibility |
 |---|---|---|
 | `manifest.json` | — | Declares the permissions, side panel, options page, and background service worker |
+| `strings.js` | Extension pages | The German texts of the interface, and the sentences that depend on numbers in both languages. The interface follows Chrome's language: German, otherwise English |
+| `_locales/` | — | Name, short description and icon tooltip in English and German, used by Chrome and the Chrome Web Store |
 | `welcome.*` | Extension page | Opens after installing. Explains what AskedFirst reads and asks for agreement |
 | `trackers.js` | All contexts except `mainworld.js` | The one list of trackers, consent platforms and consent categories |
 | `mainworld.js` | Page's own JS world | Reads `window.dataLayer`, `Cookiebot`, `UC_UI`, `Didomi`, `klaro`, `OnetrustActiveGroups`, `google_tag_data.ics` (Google's resolved consent state), `__tcfapi` — globals that are otherwise invisible from a content script — and relays them via `CustomEvent` |
@@ -96,6 +98,7 @@ If a change makes AskedFirst read or use more than the welcome page says, update
 
 - Add trackers to `TRACKERS` and consent platforms to `CMP_PLATFORMS` in `trackers.js`. The panel, the background worker and the settings page all read from there. Don't rename existing entries: the names are stored in people's settings.
 - If a consent platform is only visible as a page global, add the global to `CMP_GLOBALS` in `mainworld.js` too. To read its consent state, add a reader to `CMP_READERS` in the same file. Reading `window.X` from `content.js` won't work.
+- If you add or change a text in the interface, add its German version in `strings.js`.
 - The toolbar icons are rendered from `icons/icon.svg`.
 - Keep detection fast and defensive (`try`/`catch` everywhere) — never let the content script throw.
 

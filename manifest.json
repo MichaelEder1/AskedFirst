@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "AskedFirst: Tracker & Consent Check",
+  "name": "__MSG_name__",
   "short_name": "AskedFirst",
   "version": "1.2.0",
-  "description": "See the tracking scripts, consent tools, consent states and cookies on any webpage.",
+  "description": "__MSG_summary__",
+  "default_locale": "en",
   "minimum_chrome_version": "114",
   "permissions": ["cookies", "webRequest", "webNavigation", "scripting", "storage", "sidePanel", "browsingData"],
   "host_permissions": ["<all_urls>"],
   "action": {
-    "default_title": "Open AskedFirst",
+    "default_title": "__MSG_openPanel__",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",

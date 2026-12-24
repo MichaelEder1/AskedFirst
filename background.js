@@ -302,15 +302,6 @@ function getCookieService(name) {
 
 const SAME_SITE_LABELS = { no_restriction: 'None', lax: 'Lax', strict: 'Strict', unspecified: 'not set' };
 
-function formatExpiry(cookie) {
-  if (cookie.session || !cookie.expirationDate) return 'when the browser closes';
-  const days = (cookie.expirationDate * 1000 - Date.now()) / 86400000;
-  if (days <= 0) return 'now';
-  if (days < 1) return 'in ' + Math.ceil(days * 24) + ' h';
-  if (days < 90) return 'in ' + Math.ceil(days) + ' days';
-  return 'in ' + Math.round(days / 30.4) + ' months';
-}
-
 function describeCookie(cookie, firstParty, trackerName) {
   return {
     name: cookie.name,
@@ -319,7 +310,8 @@ function describeCookie(cookie, firstParty, trackerName) {
     httpOnly: cookie.httpOnly,
     secure: cookie.secure,
     sameSite: SAME_SITE_LABELS[cookie.sameSite] || cookie.sameSite,
-    expiry: formatExpiry(cookie),
+    // null: the cookie lasts until the browser closes
+    expires: cookie.session || !cookie.expirationDate ? null : new Date(cookie.expirationDate * 1000).toISOString(),
     firstParty,
     service: getCookieService(cookie.name) || trackerName || null
   };
@@ -516,7 +508,7 @@ async function handleDataLayerEvent(message, sender) {
   await settingsReady; // same waiting order as handleFrameDetection
   if (!hasAgreed) return;
   const event = message.payload;
-  if (JSON.stringify(event).length > MAX_DATALAYER_CHARS) event.params = { note: 'Too large to show' };
+  if (JSON.stringify(event).length > MAX_DATALAYER_CHARS) Object.assign(event, { params: {}, isTooLarge: true });
   const state = await getTabState(sender.tab.id);
   state.dataLayerEvents.unshift(event);
   state.dataLayerEvents.length = Math.min(state.dataLayerEvents.length, MAX_DATALAYER_EVENTS);

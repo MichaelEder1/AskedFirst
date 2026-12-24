@@ -1,0 +1,14 @@
+{
+  "name": {
+    "message": "AskedFirst: Cookie-Consent & Tracker prüfen",
+    "description": "Name in the Chrome Web Store, at most 75 characters"
+  },
+  "summary": {
+    "message": "Prüfe, ob Tracker vor der Cookie-Einwilligung starten. Zeigt Tags, Google Consent Mode, GTM, dataLayer und Cookies.",
+    "description": "Short store description, at most 132 characters"
+  },
+  "openPanel": {
+    "message": "AskedFirst öffnen",
+    "description": "Tooltip of the toolbar icon"
+  }
+}

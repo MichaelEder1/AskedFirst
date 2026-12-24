@@ -13,7 +13,7 @@ async function save(values) {
     return true;
   } catch (error) {
     // Chrome limits how much an extension may sync.
-    byId('saveError').textContent = `Your change was not saved: ${error.message}`;
+    byId('saveError').textContent = t('Your change was not saved: {reason}', { reason: error.message });
     byId('saveError').hidden = false;
     return false;
   }
@@ -50,8 +50,8 @@ function renderCustomTrackers() {
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.className = 'text-button';
-    remove.textContent = 'Remove';
-    remove.setAttribute('aria-label', `Remove ${tracker.name}`);
+    remove.textContent = t('Remove');
+    remove.setAttribute('aria-label', t('Remove {name}', { name: tracker.name }));
     remove.addEventListener('click', () => updateCustomTrackers(customTrackers.filter((t) => t !== tracker)));
 
     const item = document.createElement('li');
@@ -95,8 +95,8 @@ async function renderAgreement() {
   const { agreedVersion } = await chrome.storage.local.get('agreedVersion');
   const hasAgreed = agreedVersion === AGREEMENT_VERSION;
   byId('agreementText').textContent = hasAgreed
-    ? 'You agreed that AskedFirst reads the websites you open, to show you its findings. If you turn it off, it stops reading and forgets its findings. Your settings are kept.'
-    : 'AskedFirst is off and reads nothing. It needs your agreement to start.';
+    ? t('You agreed that AskedFirst reads the websites you open, to show you its findings. If you turn it off, it stops reading and forgets its findings. Your settings are kept.')
+    : t('AskedFirst is off and reads nothing. It needs your agreement to start.');
   byId('turnOffBtn').hidden = !hasAgreed;
   byId('turnOnBtn').hidden = hasAgreed;
 }
