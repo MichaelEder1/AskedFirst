@@ -1,4 +1,4 @@
-// TagLens - Settings page
+// AskedFirst - Settings page
 // The tracker and consent platform lists come from trackers.js.
 
 let disabledDetectors = [];
@@ -95,8 +95,8 @@ async function renderAgreement() {
   const { agreedVersion } = await chrome.storage.local.get('agreedVersion');
   const hasAgreed = agreedVersion === AGREEMENT_VERSION;
   byId('agreementText').textContent = hasAgreed
-    ? 'You agreed that TagLens reads the websites you open, to show you its findings. If you turn it off, it stops reading and forgets its findings. Your settings are kept.'
-    : 'TagLens is off and reads nothing. It needs your agreement to start.';
+    ? 'You agreed that AskedFirst reads the websites you open, to show you its findings. If you turn it off, it stops reading and forgets its findings. Your settings are kept.'
+    : 'AskedFirst is off and reads nothing. It needs your agreement to start.';
   byId('turnOffBtn').hidden = !hasAgreed;
   byId('turnOnBtn').hidden = hasAgreed;
 }

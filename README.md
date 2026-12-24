@@ -1,4 +1,4 @@
-# 🔍 TagLens
+# 🔍 AskedFirst
 
 **See exactly what's tracking you — trackers, consent tools, and cookies, live, on any page.**
 
@@ -7,7 +7,7 @@
 ![License: MIT](https://img.shields.io/badge/License-MIT-3b3d40?style=flat-square)
 ![Status](https://img.shields.io/badge/status-alpha-b83a2b?style=flat-square)
 
-TagLens is a Manifest V3 Chrome extension that inspects any webpage and shows you, in a docked side panel that stays open while you browse:
+AskedFirst is a Manifest V3 Chrome extension that inspects any webpage and shows you, in a docked side panel that stays open while you browse:
 
 - which **tracking scripts** are loaded (GA4, Google Ads, Meta Pixel, TikTok, Microsoft/Bing UET, Hotjar, and 15+ more) — including tags fired asynchronously from inside a GTM container that never touch the DOM
 - which **consent management platform** (CMP) is running (Cookiebot, OneTrust, Usercentrics, Didomi, Klaro, and a dozen others)
@@ -42,8 +42,8 @@ It's built to handle the cases that trip up most tag inspectors: **SSR pages**, 
 1. Open `chrome://extensions`
 2. Enable **Developer mode** (top right)
 3. Click **Load unpacked** and select this folder
-4. Read the welcome page that opens and click **I agree, start TagLens**. Until then, TagLens reads nothing
-5. Click the TagLens icon in the toolbar to open the side panel
+4. Read the welcome page that opens and click **I agree, start AskedFirst**. Until then, AskedFirst reads nothing
+5. Click the AskedFirst icon in the toolbar to open the side panel
 
 > After editing source files, click **Reload** on the extension card *and* refresh any already-open tabs — existing content script instances aren't replaced automatically.
 
@@ -58,7 +58,7 @@ Open a site that uses GTM/GA4 with a consent banner (Cookiebot, OneTrust, Userce
 | File | Runs in | Responsibility |
 |---|---|---|
 | `manifest.json` | — | Declares the permissions, side panel, options page, and background service worker |
-| `welcome.*` | Extension page | Opens after installing. Explains what TagLens reads and asks for agreement |
+| `welcome.*` | Extension page | Opens after installing. Explains what AskedFirst reads and asks for agreement |
 | `trackers.js` | All contexts except `mainworld.js` | The one list of trackers, consent platforms and consent categories |
 | `mainworld.js` | Page's own JS world | Reads `window.dataLayer`, `Cookiebot`, `UC_UI`, `Didomi`, `klaro`, `OnetrustActiveGroups`, `google_tag_data.ics` (Google's resolved consent state), `__tcfapi` — globals that are otherwise invisible from a content script — and relays them via `CustomEvent` |
 | `content.js` | Isolated world | Scans the DOM for tracker/CMP script signatures, merges in the main-world bridge data, reports per-frame findings to the background worker; a `MutationObserver` and a slow poll pick up later changes |
@@ -86,9 +86,9 @@ Open a site that uses GTM/GA4 with a consent banner (Cookiebot, OneTrust, Userce
 
 ## 🕵️ Privacy
 
-TagLens only *reads* what's on the page you're currently looking at. Nothing is sent anywhere — there's no analytics, no remote server, no telemetry. All the data it shows you stays local to your browser. It starts reading only after you agree on the welcome page, and you can turn it off in the settings. See the [privacy policy](PRIVACY.md).
+AskedFirst only *reads* what's on the page you're currently looking at. Nothing is sent anywhere — there's no analytics, no remote server, no telemetry. All the data it shows you stays local to your browser. It starts reading only after you agree on the welcome page, and you can turn it off in the settings. See the [privacy policy](PRIVACY.md).
 
-If a change makes TagLens read or use more than the welcome page says, update `welcome.html` and `PRIVACY.md`, and raise `AGREEMENT_VERSION` in `trackers.js` so everyone is asked again.
+If a change makes AskedFirst read or use more than the welcome page says, update `welcome.html` and `PRIVACY.md`, and raise `AGREEMENT_VERSION` in `trackers.js` so everyone is asked again.
 
 ---
 

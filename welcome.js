@@ -1,5 +1,5 @@
-// TagLens - Welcome page
-// Explains what TagLens reads and asks for agreement. background.js only starts
+// AskedFirst - Welcome page
+// Explains what AskedFirst reads and asks for agreement. background.js only starts
 // inspecting pages once the agreement is stored.
 
 const byId = (id) => document.getElementById(id);

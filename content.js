@@ -1,4 +1,4 @@
-// TagLens - Content script
+// AskedFirst - Content script
 //
 // Runs in every frame. Scans the page's scripts for trackers and consent
 // platforms, merges in what mainworld.js can see of the page's JavaScript, and
@@ -50,7 +50,7 @@
   const isPlainId = (value) => typeof value === 'string' && /^[\w-]{1,60}$/.test(value);
 
   function onBridgeEvent(type, handler) {
-    window.addEventListener('TagLens:' + type, (event) => {
+    window.addEventListener('AskedFirst:' + type, (event) => {
       try { if (event.detail && typeof event.detail === 'object') handler(event.detail); } catch (e) { /* ignore */ }
     });
   }
@@ -341,7 +341,7 @@
   loadCustomTrackers();
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'sync' && changes.customTrackers) loadCustomTrackers();
-    // The user turned TagLens off.
+    // The user turned AskedFirst off.
     if (area === 'local' && changes.agreedVersion && changes.agreedVersion.newValue !== AGREEMENT_VERSION) isStopped = true;
   });
 
@@ -354,6 +354,6 @@
   window.addEventListener('pageshow', (event) => { if (event.persisted) setTimeout(() => report(true), 100); });
   document.addEventListener('prerenderingchange', () => setTimeout(() => report(true), 100));
 
-  window.dispatchEvent(new CustomEvent('TagLens:requestSnapshot'));
+  window.dispatchEvent(new CustomEvent('AskedFirst:requestSnapshot'));
   report(true);
 })();

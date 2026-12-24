@@ -1,4 +1,4 @@
-// TagLens - Shared definitions
+// AskedFirst - Shared definitions
 //
 // The single list of trackers, consent platforms and consent categories. It is
 // a classic script so all three contexts can load it without a build step:
@@ -8,8 +8,8 @@
 // The `name` values are stored in people's settings (disabledDetectors), so
 // renaming one silently re-enables it for everyone who had switched it off.
 
-// TagLens inspects nothing until the user agrees on the welcome page. The version
-// they agreed to is stored as `agreedVersion`. Raise this number if TagLens starts
+// AskedFirst inspects nothing until the user agrees on the welcome page. The version
+// they agreed to is stored as `agreedVersion`. Raise this number if AskedFirst starts
 // to read or use more than welcome.html says, so that everyone is asked again.
 const AGREEMENT_VERSION = 1;
 

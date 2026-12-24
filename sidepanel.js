@@ -1,4 +1,4 @@
-// TagLens - Side panel
+// AskedFirst - Side panel
 //
 // The panel stays open while the user switches tabs and navigates, so it keeps
 // track of the current tab and refreshes whenever something about it changes.
@@ -28,7 +28,7 @@ async function loadData() {
     currentTab = null;
     if (!byId('filterInput').hidden) toggleFilter(false);
     byId('site').textContent = '';
-    showMessage('TagLens is off. It needs your agreement before it reads anything on the websites you visit.', 'agreeBtn');
+    showMessage('AskedFirst is off. It needs your agreement before it reads anything on the websites you visit.', 'agreeBtn');
     return;
   }
 
@@ -39,18 +39,18 @@ async function loadData() {
   showSite(tab.url);
 
   if (!/^https?:/i.test(tab.url || '')) {
-    showMessage('TagLens can only inspect websites. Open a page that starts with http or https.');
+    showMessage('AskedFirst can only inspect websites. Open a page that starts with http or https.');
     return;
   }
 
   const data = await chrome.runtime.sendMessage({ action: 'getTabData', tabId: tab.id }).catch(() => null);
   if (!currentTab || currentTab.id !== tab.id) return; // the user moved on while we waited
   if (!data) {
-    showMessage('TagLens could not read this page.', 'reloadBtn');
+    showMessage('AskedFirst could not read this page.', 'reloadBtn');
   } else if (data.needsReload && data.isLoading) {
     showMessage('Loading…');
   } else if (data.needsReload) {
-    showMessage('This page was open before TagLens started, so it could not be inspected. If this message stays after a reload, Chrome does not allow extensions on this page.', 'reloadBtn');
+    showMessage('This page was open before AskedFirst started, so it could not be inspected. If this message stays after a reload, Chrome does not allow extensions on this page.', 'reloadBtn');
   } else {
     lastData = data;
     render();
@@ -428,7 +428,7 @@ function exportReport() {
   const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = `taglens-${new URL(lastData.url).hostname}-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`;
+  link.download = `askedfirst-${new URL(lastData.url).hostname}-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
   showToast('Report exported, without cookie values.');

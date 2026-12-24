@@ -1,4 +1,4 @@
-// TagLens - Main-world bridge
+// AskedFirst - Main-world bridge
 //
 // Content scripts run in an "isolated world": they share the page's DOM but not
 // its JavaScript globals. window.dataLayer, window.Cookiebot, window.UC_UI and
@@ -28,7 +28,7 @@
   }
 
   function emit(type, detail) {
-    try { window.dispatchEvent(new CustomEvent('TagLens:' + type, { detail })); } catch (e) { /* ignore */ }
+    try { window.dispatchEvent(new CustomEvent('AskedFirst:' + type, { detail })); } catch (e) { /* ignore */ }
   }
 
   // Reads a page global. An element with id="klaro" also shows up as
@@ -369,7 +369,7 @@
   }
 
   // content.js loads after this script and asks for the current state then.
-  window.addEventListener('TagLens:requestSnapshot', () => sendSnapshot({ force: true }));
+  window.addEventListener('AskedFirst:requestSnapshot', () => sendSnapshot({ force: true }));
 
   watchDataLayer();
   watchTcf(0);

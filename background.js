@@ -1,4 +1,4 @@
-// TagLens - Background service worker
+// AskedFirst - Background service worker
 //
 // Holds the state of every tab. It combines:
 //  - what content.js reports from each frame
@@ -83,7 +83,7 @@ function updateContentScripts() {
     const missing = CONTENT_SCRIPTS.filter((script) => !registered.includes(script.id));
     if (hasAgreed && missing.length) await chrome.scripting.registerContentScripts(missing);
     if (!hasAgreed && registered.length) await chrome.scripting.unregisterContentScripts();
-  }).catch((error) => console.error('TagLens could not update its page scripts:', error));
+  }).catch((error) => console.error('AskedFirst could not update its page scripts:', error));
   return scriptsReady;
 }
 updateContentScripts();
@@ -484,7 +484,7 @@ async function getTabData(tabId) {
     cookies: await getCookies(tab.url, state),
     dataLayerEvents: state.dataLayerEvents,
     url: tab.url,
-    // No report from the page: it was opened before TagLens was installed or
+    // No report from the page: it was opened before AskedFirst was installed or
     // updated, or Chrome doesn't allow extensions on it.
     needsReload: !state.frames[0],
     isLoading: tab.status !== 'complete'
